@@ -284,6 +284,11 @@ if [[ "${YES:-0}" != 1 ]]; then
 fi
 
 # --- act ---------------------------------------------------------------------------------------
+# Gas limits come from the chain's own eth_estimateGas (times forge's 130%), not from forge's local
+# EVM. Chains price contract creation differently: Sepolia charged about 1,500 gas per code byte in
+# November 2026 against 200 elsewhere, so a limit from the local EVM ran the deploy out of gas.
+# Deploy and addNode both create contracts (the verifier, then one SSTORE2 key blob per version).
+GAS_FROM_CHAIN=(--skip-simulation)
 RESULT=()
 for i in "${!CHAIN_LIST[@]}"; do
   c=${CHAIN_LIST[$i]}
@@ -293,7 +298,7 @@ for i in "${!CHAIN_LIST[@]}"; do
   echo
   echo "=== $c"
   if [[ "${ACTION[$i]}" == deploy ]]; then
-    args=(script script/Deploy.s.sol:Deploy --rpc-url "$url" --broadcast)
+    args=(script script/Deploy.s.sol:Deploy --rpc-url "$url" --broadcast "${GAS_FROM_CHAIN[@]}")
     if [[ "${VERIFY:-0}" == 1 ]]; then args+=(--verify --etherscan-api-key "$ETHERSCAN_API_KEY"); fi
     set +e
     forge "${args[@]}"
@@ -313,10 +318,10 @@ for i in "${!CHAIN_LIST[@]}"; do
       set +e
       if [[ "${NODE_KIND[$j]}" == key ]]; then
         VERIFIER="$PREDICTED" NODE_PRIVATE_KEY="${NODE_A[$j]}" \
-          forge script script/AddNode.s.sol:AddNode --rpc-url "$url" --broadcast
+          forge script script/AddNode.s.sol:AddNode --rpc-url "$url" --broadcast "${GAS_FROM_CHAIN[@]}"
       else
         VERIFIER="$PREDICTED" COMPRESSED_PUBKEY="${NODE_A[$j]}" POP_SIGNATURE="${NODE_B[$j]}" POP_COMMITMENT="${NODE_C[$j]}" \
-          forge script script/AddNode.s.sol:AddNode --rpc-url "$url" --broadcast
+          forge script script/AddNode.s.sol:AddNode --rpc-url "$url" --broadcast "${GAS_FROM_CHAIN[@]}"
       fi
       status=$?
       set -e
