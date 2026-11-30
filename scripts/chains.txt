@@ -1,0 +1,7 @@
+# Chains scripts/multichain.sh deploys to, one per line (names from chain_info in that script).
+# The verifier gets the same address on every chain. Edit this list, or pass --chains="..." instead.
+eth-sepolia
+arb-sepolia
+base-sepolia
+avax-fuji
+bnb-testnet
