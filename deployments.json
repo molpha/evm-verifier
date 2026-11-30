@@ -4,17 +4,23 @@
     "salt": "0x1a13ffd79d1e3978d58b0c0917160c77790755e53333227fc04e68f2963e93cc",
     "create2Factory": "0x4e59b44847b379578588920cA78FbF26c0B4956C",
     "initialProtocolAdmin": "0x6c6bCc50dDAA6884125e1060DCd6363F8866380A",
-    "initCodeHash": "0xe3b58161a1f6deb70b7e462460569f678e6fd5d0071c99cb7bd1a7ebbb68caed",
-    "address": "0x0000000000000000000000000000000000000000",
-    "status": "provisional",
-    "chains": {}
+    "initCodeHash": "0xc5d48aa48027174b914255b3ed6e552fe6a9ac0b6e1cdcc2aae9182509f63305",
+    "address": "0xae75409cb23EB85023d23A7AE37B322e53B9d485",
+    "status": "testnet",
+    "chains": {
+      "97": "0xae75409cb23EB85023d23A7AE37B322e53B9d485",
+      "43113": "0xae75409cb23EB85023d23A7AE37B322e53B9d485",
+      "84532": "0xae75409cb23EB85023d23A7AE37B322e53B9d485",
+      "421614": "0xae75409cb23EB85023d23A7AE37B322e53B9d485",
+      "11155111": "0xae75409cb23EB85023d23A7AE37B322e53B9d485"
+    }
   },
   "deprecated": [
     {
       "address": "0xA6e49A3A1caf3E110cC04765B934C8FF118C2568",
       "reason": "Enforced committee selection in verify (a signer outside the round's selection was rejected) and swap-and-pop node indexes; constructor took a redundancy buffer.",
       "chains": ["97", "43113", "11155111", "421614"],
-      "migrate": "Repoint to the address published under .verifier once the stable-slots verifier is deployed. It would land on 0x6fD153DAf6dd4F456A4cCd2c95Ee788F5A5B43ae with the pinned salt and admin."
+      "migrate": "Repoint to the stable-slots verifier published under .verifier (0xae75409cb23EB85023d23A7AE37B322e53B9d485)."
     },
     {
       "address": "0xE1fd792b7E54e0C8F0Cd1c8055E446ff36d233eB",
