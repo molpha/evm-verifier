@@ -134,13 +134,13 @@ contract Verifier is IVerifier, Ownable {
         uint256 entry = registryEntries[registryVersion];
         uint256 slotCount = entry.nodeCount();
 
+        _verifyPop(pubkey, compressedPubKey, pop);
+
         // A hole is reusable, so a full table only refuses when it has no hole.
         bytes memory keysBlob = SSTORE2.read(entry.pointerOf());
         uint256 slot = keysBlob.firstFreeSlot();
         bool appended = slot == slotCount;
         if (appended && slotCount >= MAX_NODES) revert MaxNodesReached();
-
-        _verifyPop(pubkey, compressedPubKey, pop);
 
         if (appended) {
             keysBlob.addPubkey(pubkey);
