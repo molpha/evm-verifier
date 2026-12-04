@@ -306,6 +306,31 @@ Those local deployment outputs are intentionally ignored by git.
 
 The script maps common chain IDs to readable folder names, including `ethereum`, `sepolia`, `anvil`, `avalanche-fuji`, `avalanche`, `arbitrum-sepolia`, `arbitrum-one`, `bsc-testnet`, `bsc`, `xdc-apothem`, `base-sepolia`, `base`, `polygon`, and `polygon-amoy`. Unknown chains use `chain-<id>`.
 
+### Several chains with one Alchemy key
+
+`scripts/multichain.sh` runs the deploy and the node registration on every chain in
+`scripts/chains.txt` (or `--chains="eth-sepolia arb-sepolia"`), building each RPC URL from
+`ALCHEMY_API_KEY`. To change the chains, edit the list; a chain that is not in the script's
+`chain_info` table needs one line there (its Alchemy network name and chain ID).
+
+```bash
+export ALCHEMY_API_KEY=<key>
+export PRIVATE_KEY=<deployer-or-owner-key>
+
+scripts/multichain.sh status                      # read-only, every chain
+scripts/multichain.sh deploy                      # VERIFY=1 with ETHERSCAN_API_KEY also verifies sources
+scripts/multichain.sh add-nodes /path/to/nodes.json
+```
+
+- Before sending anything it checks every chain: the RPC reports the expected chain ID and the
+  CREATE2 factory is there. One failed check stops the run before any transaction.
+- `deploy` skips a chain that already has the verifier. `add-nodes` needs the owner's key and adds
+  the file's nodes, in order, only to an empty registry, so every chain ends at the same registry
+  version with the same slots. A registry that already holds them all is skipped; any other state
+  stops the run. Keep the nodes file outside the repository.
+- It asks for confirmation before sending (`YES=1` skips it) and prints no key or keyed URL.
+- `anvil` in the chain list uses `ANVIL_RPC_URL` (default `http://127.0.0.1:8545`) instead of Alchemy.
+
 ## Node registration
 
 Only the current `owner()` can add or remove nodes.
