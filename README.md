@@ -24,8 +24,9 @@ This repository contains the on-chain verification layer only. It does not aggre
 
 `Verifier` combines a versioned oracle-node registry with aggregate Schnorr verification over any quorum of registered nodes:
 
-- Up to 256 active oracle nodes, represented by a single 256-bit signer bitmap.
-- Node registration requires a Schnorr proof-of-possession over the node's compressed secp256k1 public key.
+- One 256-bit signer bitmap: up to 64 oracle nodes (bits 0..63) and up to 191 provider signers (bit `64 + p` is provider slot `p`, slots 1..191; slot 0 is reserved for the Molpha signer).
+- A provider signer is a data provider's own key co-signing the same aggregate. Its bit counts toward `signaturesRequired` like a node bit, so a provider round is `signaturesRequired - 1` nodes plus the provider, and an attestation may carry at most one provider bit. `MolphaLib.verifyProvenance` / `requireProvenance` check that the bit belongs to the provider a consumer expects, by its stable id.
+- Node registration requires a Schnorr proof-of-possession over the node's compressed secp256k1 public key; provider registration (`addProvider(slot, key, pop, id)`) uses the same proof over its own domain, `MOLPHA_PROVIDER_POP_V1`.
 - Every registry mutation creates an immutable SSTORE2-backed public-key snapshot.
 - Historical registry versions remain verifiable after later node additions or removals.
 - A node keeps its key slot (its signer bit) for as long as it is registered: removing a node leaves a hole instead of moving another node into it.

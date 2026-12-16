@@ -15,14 +15,23 @@ import {KeysCommitmentLib} from "./libs/KeysCommitmentLib.sol";
 
 /// @title Verifier
 /// @notice Registry for managing nodes and verifying Schnorr signatures
-/// @dev Uses SSTORE2 for efficient storage of node public keys, supports up to 256 nodes.
-///      Every mutation publishes a new registry version; historical versions stay verifiable
-///      until their successor's activation plus `PREVIOUS_GRACE`. See `docs/registry-v2.md`.
+/// @dev Uses SSTORE2 for efficient storage of the signer public keys: one table of up to 256
+///      slots, one per bit of the signers bitmap. Every mutation publishes a new registry version;
+///      historical versions stay verifiable until their successor's activation plus
+///      `PREVIOUS_GRACE`. See `docs/registry-v2.md`.
 ///
-///      Slots are stable: removing a node zeroes its key slot instead of moving the last key into
-///      it, so every other node keeps the bit it signs with. `addNode` takes the lowest hole, or
-///      the slot after the last. `verify` accepts any quorum of live nodes; committee selection is
-///      not part of verification.
+///      Slots `0..63` are operator nodes and slots `64..255` provider signers: provider slot `p`
+///      is table index (and bitmap bit) `64 + p`, with provider slot 0 reserved for the Molpha
+///      signer. Every bitmap bit names the slot of the same index, and the aggregate key is the
+///      plain sum of every set bit, providers included. A provider bit counts toward
+///      `signaturesRequired` like a node bit, so a provider round carries `signaturesRequired - 1`
+///      nodes and the provider. At most one provider bit may be set (`R_BAD_QUORUM` otherwise): a
+///      source names one provider.
+///
+///      Slots are stable: removing a key zeroes its slot instead of moving the last key into it,
+///      so every other signer keeps the bit it signs with. `addNode` takes the lowest hole below
+///      64, or the slot after the last node; `addProvider` names its slot. `verify` accepts any
+///      quorum of live signers; committee selection is not part of verification.
 contract Verifier is IVerifier, Ownable {
     using LibSchnorr for LibSecp256k1.Point;
     using LibSecp256k1 for LibSecp256k1.Point;
@@ -31,17 +40,23 @@ contract Verifier is IVerifier, Ownable {
     using PubkeyBlobLib for bytes;
     using LibBit for uint256;
 
-    uint256 private constant MAX_NODES = 256;
+    /// @dev Bits `0..63` of the signers bitmap are nodes; bits `64..255` are provider slots.
+    uint256 private constant NODE_SLOTS = 64;
+    /// @dev Provider slots `0..191`; slot 0 is reserved for the Molpha signer.
+    uint256 private constant PROVIDER_SLOTS = 192;
     uint8 private constant NEVER = 0;
     uint8 private constant ACTIVE = 1;
     uint8 private constant RETIRED = 2;
     uint8 private constant OP_ADD = 1;
     uint8 private constant OP_REMOVE = 2;
+    uint8 private constant OP_ADD_PROVIDER = 3;
+    uint8 private constant OP_REMOVE_PROVIDER = 4;
 
     /// @dev Seconds a retired version stays acceptable after its successor activates.
     uint256 private constant PREVIOUS_GRACE = 60;
 
     bytes32 private constant POP_DOMAIN = keccak256("MOLPHA_VERIFIER_V1");
+    bytes32 private constant PROVIDER_POP_DOMAIN = keccak256("MOLPHA_PROVIDER_POP_V1");
     bytes32 private constant TRANSITION_DOMAIN = keccak256("MOLPHA_REGISTRY_TRANSITION_V2");
     bytes32 private constant GENESIS_ROOT = keccak256("MOLPHA_REGISTRY_GENESIS_V1");
 
@@ -52,6 +67,13 @@ contract Verifier is IVerifier, Ownable {
     mapping(address node => uint8 status) public nodeStatus;
 
     uint256 private registryVersionCount;
+
+    /// @inheritdoc IVerifier
+    mapping(address key => uint8 status) public providerStatus;
+    /// @dev Provider key -> `id + 1`, kept after removal (0 = never a provider).
+    mapping(address key => uint64 idPlusOne) private providerIdPlusOne;
+    /// @dev Provider ids ever registered. Ids are never reused.
+    mapping(uint32 id => bool used) private providerIdUsed;
 
     constructor(address initialProtocolAdmin) {
         if (initialProtocolAdmin == address(0)) revert ZeroAdmin();
@@ -81,6 +103,12 @@ contract Verifier is IVerifier, Ownable {
         if (schnorrData.signature == 0) return (false, VerifyCodes.R_MALFORMED);
         if (uint256(schnorrData.signature) >= LibSecp256k1.Q()) return (false, VerifyCodes.R_MALFORMED);
         if (schnorrData.commitment == address(0)) return (false, VerifyCodes.R_MALFORMED);
+        // A provider bit counts as one signer, like a node bit, but an attestation carries at most
+        // one (a source names one provider): more than one bit set in bits 64..255 is refused.
+        uint256 providerBits = schnorrData.signersBitmap >> NODE_SLOTS;
+        unchecked {
+            if (providerBits & (providerBits - 1) != 0) return (false, VerifyCodes.R_BAD_QUORUM);
+        }
         if (schnorrData.signersBitmap.popCount() < dataUpdate.signaturesRequired) {
             return (false, VerifyCodes.R_MALFORMED);
         }
@@ -128,19 +156,21 @@ contract Verifier is IVerifier, Ownable {
 
         address node = pubkey.toAddress();
         if (node == address(0)) revert ZeroAddress();
-        if (nodeStatus[node] != NEVER) revert NodeNotEligible();
+        // A key is a node or a provider, never both, and never comes back.
+        if (nodeStatus[node] != NEVER || providerStatus[node] != NEVER) revert NodeNotEligible();
 
         uint256 registryVersion = registryVersionCount;
         uint256 entry = registryEntries[registryVersion];
         uint256 slotCount = entry.nodeCount();
 
-        _verifyPop(pubkey, compressedPubKey, pop);
+        _verifyPop(pubkey, compressedPubKey, POP_DOMAIN, pop);
 
-        // A hole is reusable, so a full table only refuses when it has no hole.
+        // Nodes live in slots 0..63. A hole there is reusable, so the node segment only refuses
+        // when all 64 are live, whatever the provider slots above it hold.
         bytes memory keysBlob = SSTORE2.read(entry.pointerOf());
-        uint256 slot = keysBlob.firstFreeSlot();
+        uint256 slot = keysBlob.firstFreeSlotBelow(NODE_SLOTS);
+        if (slot == NODE_SLOTS) revert MaxNodesReached();
         bool appended = slot == slotCount;
-        if (appended && slotCount >= MAX_NODES) revert MaxNodesReached();
 
         if (appended) {
             keysBlob.addPubkey(pubkey);
@@ -159,6 +189,73 @@ contract Verifier is IVerifier, Ownable {
     /// @inheritdoc IVerifier
     function removeNode(address node, uint256 index) external override onlyOwner {
         _removeNodeAt(node, index);
+    }
+
+    /// @inheritdoc IVerifier
+    function addProvider(uint256 slot, bytes memory compressedPubKey, SchnorrProof calldata pop, uint32 id)
+        external
+        onlyOwner
+    {
+        uint256 index = _providerIndex(slot);
+
+        LibSecp256k1.Point memory pubkey = LibSecp256k1.decompress(compressedPubKey);
+        if (pubkey.isZeroPoint()) revert InvalidPublicKey();
+        address key = pubkey.toAddress();
+        if (key == address(0)) revert ZeroAddress();
+        if (nodeStatus[key] != NEVER || providerStatus[key] != NEVER) revert ProviderNotEligible();
+        if (providerIdUsed[id]) revert ProviderIdTaken();
+
+        uint256 registryVersion = registryVersionCount;
+        uint256 entry = registryEntries[registryVersion];
+        uint256 slotCount = entry.nodeCount();
+
+        bytes memory keysBlob = SSTORE2.read(entry.pointerOf());
+        if (index < slotCount) {
+            if (!keysBlob.getNode(index).isZeroPoint()) revert ProviderSlotTaken();
+        }
+
+        _verifyPop(pubkey, compressedPubKey, PROVIDER_POP_DOMAIN, pop);
+
+        // A slot past the table grows it, the gap up to the slot all holes.
+        uint256 newCount = slotCount;
+        if (index >= slotCount) {
+            newCount = index + 1;
+            keysBlob = keysBlob.grown(newCount);
+        }
+        keysBlob.setPubkey(index, pubkey);
+        address newPointer = SSTORE2.write(keysBlob);
+
+        _publishRegistryTransition(registryVersion, newPointer, newCount, keysBlob, OP_ADD_PROVIDER);
+
+        providerStatus[key] = ACTIVE;
+        providerIdPlusOne[key] = uint64(id) + 1;
+        providerIdUsed[id] = true;
+
+        emit LogProviderAdded(key, id, slot, newPointer);
+    }
+
+    /// @inheritdoc IVerifier
+    function removeProvider(uint256 slot) external onlyOwner {
+        uint256 index = _providerIndex(slot);
+
+        uint256 registryVersion = registryVersionCount;
+        uint256 entry = registryEntries[registryVersion];
+        if (index >= entry.nodeCount()) revert ProviderNotFound();
+
+        bytes memory keysBlob = SSTORE2.read(entry.pointerOf());
+        LibSecp256k1.Point memory pubkey = keysBlob.getNode(index);
+        if (pubkey.isZeroPoint()) revert ProviderNotFound();
+        address key = pubkey.toAddress();
+
+        providerStatus[key] = RETIRED;
+
+        uint256 newCount = keysBlob.clearPubkey(index);
+        address newPointer = SSTORE2.write(keysBlob);
+
+        _publishRegistryTransition(registryVersion, newPointer, newCount, keysBlob, OP_REMOVE_PROVIDER);
+
+        // The id stays with the key: older versions still hold it in their table.
+        emit LogProviderRemoved(key, uint32(providerIdPlusOne[key] - 1), slot, newPointer);
     }
 
     // -------------------------------------------------------------------------
@@ -219,9 +316,35 @@ contract Verifier is IVerifier, Ownable {
         return nodeStatus[node] == ACTIVE;
     }
 
+    /// @inheritdoc IVerifier
+    function providerIdOfKey(address key) public view returns (bool known, uint32 id) {
+        uint64 stored = providerIdPlusOne[key];
+        if (stored == 0) return (false, 0);
+        // forge-lint: disable-next-line(unsafe-typecast)
+        return (true, uint32(stored - 1));
+    }
+
+    /// @inheritdoc IVerifier
+    function providerIdAt(uint256 registryVersion, uint256 slot) external view returns (bool known, uint32 id) {
+        uint256 entry = _existingEntry(registryVersion);
+        if (slot >= PROVIDER_SLOTS) revert InvalidProviderSlot();
+        // Past the table and holes both read as the zero point.
+        LibSecp256k1.Point memory pubkey = entry.nodeAt(NODE_SLOTS + slot);
+        if (pubkey.isZeroPoint()) return (false, 0);
+        return providerIdOfKey(pubkey.toAddress());
+    }
+
     // -------------------------------------------------------------------------
     // Internals
     // -------------------------------------------------------------------------
+
+    /// @dev Table index of provider slot `slot`, reverting outside `1..191`.
+    function _providerIndex(uint256 slot) private pure returns (uint256) {
+        if (slot == 0 || slot >= PROVIDER_SLOTS) revert InvalidProviderSlot();
+        unchecked {
+            return NODE_SLOTS + slot;
+        }
+    }
 
     /// @dev Loads a registry entry, reverting when the version was never published.
     function _existingEntry(uint256 version) private view returns (uint256 entry) {
@@ -310,11 +433,14 @@ contract Verifier is IVerifier, Ownable {
     }
 
     /// @dev Binds the proof to this deployment, so a PoP cannot be replayed onto another chain's verifier.
-    function _verifyPop(LibSecp256k1.Point memory pubkey, bytes memory compressedPubKey, SchnorrProof calldata pop)
-        private
-        view
-    {
-        bytes32 digest = keccak256(abi.encodePacked(POP_DOMAIN, address(this), compressedPubKey));
+    ///      `domain` separates node and provider proofs, so neither stands in for the other.
+    function _verifyPop(
+        LibSecp256k1.Point memory pubkey,
+        bytes memory compressedPubKey,
+        bytes32 domain,
+        SchnorrProof calldata pop
+    ) private view {
+        bytes32 digest = keccak256(abi.encodePacked(domain, address(this), compressedPubKey));
         if (!pubkey.verifySignature(digest, pop.signature, pop.commitment)) revert InvalidPoP();
     }
 }

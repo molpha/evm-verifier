@@ -225,11 +225,11 @@ contract VerifierRegistryTest is VerifierTestBase {
         verifier.removeNode(pubkeys[0].toAddress(), 1);
     }
 
-    /// @dev Signer bitmaps are one 256-bit word, so a 257th slot could never be addressed by a
-    ///      signature. The cap is on slots: a hole is a free slot, a full table of live nodes is not.
+    /// @dev Nodes own bits 0..63 of the signer bitmap; the rest belong to provider slots. The cap is
+    ///      on node slots: a hole is a free slot, 64 live nodes are a full node segment.
     function test_addNode_revertsWhenRegistryIsFull() public {
-        _addNodes(verifier, 256);
-        assertEq(verifier.getTotalNodes(), 256);
+        _addNodes(verifier, 64);
+        assertEq(verifier.getTotalNodes(), 64);
 
         uint256 secret = _secret(1000);
         bytes memory compressed = LibSecp256k1.compress(LibSecp256k1.mulAffine(LibSecp256k1.G(), secret));
@@ -239,11 +239,35 @@ contract VerifierRegistryTest is VerifierTestBase {
         verifier.addNode(compressed, proof);
 
         _removeNode(verifier, 0);
-        assertEq(verifier.getTotalNodes(), 256, "a hole in the middle keeps the slot count");
+        assertEq(verifier.getTotalNodes(), 64, "a hole in the middle keeps the slot count");
         verifier.addNode(compressed, proof);
-        assertEq(verifier.getTotalNodes(), 256, "the hole is reusable");
+        assertEq(verifier.getTotalNodes(), 64, "the hole is reusable");
 
         _expectFullRegistryRevert(_secret(1001));
+    }
+
+    /// @dev Provider slots above the node segment are no room for a node: with 64 live nodes and a
+    ///      provider the table is 66 slots long, and a node still has nowhere to go.
+    function test_addNode_neverTakesAProviderSlot() public {
+        _addNodes(verifier, 64);
+        _appendProvider(verifier, 1, 1);
+        assertEq(verifier.getTotalNodes(), 66);
+
+        // The reserved provider slot 0 (bit 64) is a hole, yet not a node's.
+        _expectFullRegistryRevert(_secret(1001));
+    }
+
+    /// @dev With a provider in the table, the node holes below 64 are where new nodes go.
+    function test_addNode_fillsTheNodeGapBelowAProvider() public {
+        _addNodes(verifier, 3);
+        _appendProvider(verifier, 2, 2);
+        assertEq(verifier.getTotalNodes(), 67);
+
+        _appendNode(verifier, 4);
+        bytes memory blob = SSTORE2.read(verifier.getRegistryPointer());
+        assertEq(blob.getNode(3).x, pubkeys[pubkeys.length - 1].x, "the new node takes slot 3");
+        assertEq(verifier.getTotalNodes(), 67, "the table does not grow");
+        assertEq(blob.getNode(66).x, LibSecp256k1.mulAffine(LibSecp256k1.G(), _providerSecret(2)).x);
     }
 
     function _expectFullRegistryRevert(uint256 secret) internal {
@@ -406,22 +430,34 @@ contract VerifierRegistryTest is VerifierTestBase {
         revert("no such live slot");
     }
 
-    /// @dev Removing the node in slot 255 of a full table trims it; a middle removal leaves a hole
-    ///      and nobody moves, whatever the table size.
+    /// @dev Removing the node in slot 63 of a full node segment trims it; a middle removal leaves a
+    ///      hole and nobody moves, whatever the table size.
     function test_removeNode_atFullSizeLeavesAHoleInTheMiddleAndTrimsTheLast() public {
-        _addNodes(verifier, 256);
+        _addNodes(verifier, 64);
         address removed = pubkeys[0].toAddress();
-        address last = pubkeys[255].toAddress();
+        address last = pubkeys[63].toAddress();
 
         _removeNode(verifier, 0);
 
         assertEq(verifier.nodeStatus(removed), RETIRED);
-        assertTrue(verifier.isNode(last), "the node in slot 255 stays in slot 255");
-        assertEq(verifier.getTotalNodes(), 256);
-        assertEq(SSTORE2.read(verifier.getRegistryPointer()).getNode(255).x, pubkeys[255].x);
+        assertTrue(verifier.isNode(last), "the node in slot 63 stays in slot 63");
+        assertEq(verifier.getTotalNodes(), 64);
+        assertEq(SSTORE2.read(verifier.getRegistryPointer()).getNode(63).x, pubkeys[63].x);
 
-        _removeNode(verifier, 255);
-        assertEq(verifier.getTotalNodes(), 255, "slot 255 is trimmed; the hole at 0 stays");
+        _removeNode(verifier, 63);
+        assertEq(verifier.getTotalNodes(), 63, "slot 63 is trimmed; the hole at 0 stays");
+    }
+
+    /// @dev A provider above the node segment holds the table open: removing the last node leaves a
+    ///      hole, and the provider keeps its slot.
+    function test_removeNode_belowAProviderLeavesAHoleAndNoTrim() public {
+        _addNodes(verifier, 5);
+        _appendProvider(verifier, 1, 1);
+        _removeNode(verifier, 4);
+        assertEq(verifier.getTotalNodes(), 66, "the provider at bit 65 still ends the table");
+        bytes memory blob = SSTORE2.read(verifier.getRegistryPointer());
+        assertEq(blob.getNode(4).x | blob.getNode(4).y, 0);
+        assertEq(blob.getNode(65).x, pubkeys[65].x);
     }
 
     function _recordRegistryPointer(Verifier target) internal {

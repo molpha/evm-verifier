@@ -18,6 +18,10 @@ import {MolphaSigLib} from "./MolphaSigLib.sol";
 ///          signer.attest(SOURCE_ID, bytes32(uint256(1234)), 5, uint64(block.timestamp) * 1000);
 ///      ```
 ///
+///      A provider signer joins the same way: `registerProvider(slot, id)`, then
+///      `attestWithProvider(...)` signs with `signaturesRequired - 1` nodes plus that provider, which
+///      `MolphaLib.verifyProvenance` / `requireProvenance` accept for `id`.
+///
 ///      Uses no cheatcodes, so it works from any contract and needs no forge-std. It owns the
 ///      `Verifier` it deploys, which is what lets it register nodes without pranking. Test-only:
 ///      keys are deterministic and public. Pinned to `^0.8.31` because it deploys the real
@@ -34,6 +38,15 @@ contract MolphaTestSigner {
     /// @dev Keys are derived from a running counter, so a node added after a removal never reuses
     ///      a removed node's key (the verifier would refuse it: a retired address stays retired).
     uint256 internal _nextKey = 1;
+
+    /// @dev Provider slot -> key secret (0 = no provider in that slot). Kept apart from the node
+    ///      mirrors, so a node attestation never picks a provider.
+    mapping(uint256 slot => uint256 secret) internal _providerSecrets;
+
+    /// @dev Provider keys come from their own counter range, far from the node keys.
+    uint256 internal _nextProviderKey = 1_000_000;
+
+    uint256 internal constant NODE_SLOTS = 64;
 
     constructor() {
         verifier = new Verifier(address(this));
@@ -74,6 +87,66 @@ contract MolphaTestSigner {
             _pubkeys.pop();
             _secrets.pop();
         }
+    }
+
+    /// @notice Register a deterministic provider signer in provider slot `slot` (bit `64 + slot`)
+    ///         under the stable provider id `id`, with a valid provider proof of possession.
+    function registerProvider(uint256 slot, uint32 id) external {
+        uint256 secret = MolphaSigLib.testSecret(_nextProviderKey++);
+        bytes memory compressed = LibSecp256k1.compress(LibSecp256k1.mulAffine(LibSecp256k1.G(), secret));
+        verifier.addProvider(
+            slot, compressed, MolphaSigLib.providerProofOfPossession(address(verifier), compressed, secret), id
+        );
+        _providerSecrets[slot] = secret;
+    }
+
+    /// @notice Remove the provider in `slot`. Its key and id stay retired.
+    function removeProvider(uint256 slot) external {
+        verifier.removeProvider(slot);
+        delete _providerSecrets[slot];
+    }
+
+    /// @notice Sign with the lowest `signaturesRequired - 1` live nodes plus the provider in
+    ///         `providerSlot`: a provider round, as the gateway produces it.
+    function attestWithProvider(
+        bytes32 sourceId,
+        bytes32 value,
+        uint8 signaturesRequired,
+        uint256 providerSlot,
+        uint64 timestamp
+    ) external view returns (IVerifier.Attestation memory) {
+        uint256 providerSecret = _providerSecrets[providerSlot];
+        require(providerSecret != 0, "no provider in slot");
+
+        // Key mirrors with the provider at its bit, the gap holes.
+        uint256 index = NODE_SLOTS + providerSlot;
+        uint256[] memory secrets = new uint256[](index + 1);
+        LibSecp256k1.Point[] memory pubkeys = new LibSecp256k1.Point[](index + 1);
+        for (uint256 i; i < _pubkeys.length; ++i) {
+            secrets[i] = _secrets[i];
+            pubkeys[i] = _pubkeys[i];
+        }
+        secrets[index] = providerSecret;
+        pubkeys[index] = LibSecp256k1.mulAffine(LibSecp256k1.G(), providerSecret);
+
+        uint256 signersBitmap = uint256(1) << index;
+        if (signaturesRequired > 1) {
+            uint256[] memory nodes = MolphaSigLib.pickSignerIndices(
+                MolphaSigLib.liveBitmap(_pubkeys), _pubkeys.length, signaturesRequired - 1
+            );
+            for (uint256 i; i < nodes.length; ++i) {
+                signersBitmap |= uint256(1) << nodes[i];
+            }
+        }
+
+        IVerifier.AttestationPayload memory payload = IVerifier.AttestationPayload({
+            value: value,
+            sourceId: sourceId,
+            registryVersion: uint32(verifier.getRegistryVersion()),
+            signaturesRequired: signaturesRequired,
+            timestamp: timestamp
+        });
+        return MolphaSigLib.buildAttestationWithBitmap(secrets, pubkeys, payload, signersBitmap);
     }
 
     function _firstFreeSlot() internal view returns (uint256 slot) {
