@@ -15,15 +15,16 @@ pragma solidity >=0.8.4 <0.9.0;
 ///      fails if any ingredient drifts.
 library MolphaAddresses {
     /// @notice The Molpha verifier (`verify(Attestation,uint64)`).
-    /// @dev The stable-slots verifier (no selection check in `verify`, stable node slots, no
-    ///      redundancy buffer, constructor `(admin)`), deployed 2026-11-30 on the testnets listed in
-    ///      `deployments.json`. The previous deployment, 0xA6e49A3A1caf3E110cC04765B934C8FF118C2568,
-    ///      is listed under `deprecated` there.
-    address internal constant VERIFIER = 0xae75409cb23EB85023d23A7AE37B322e53B9d485;
+    /// @dev PROVISIONAL: zero until the provider-signer verifier (64 node slots plus 191 provider
+    ///      slots in the signers bitmap, `addProvider` / `removeProvider`, `providerIdAt`) is
+    ///      deployed. The stable-slots deployment, 0xae75409cb23EB85023d23A7AE37B322e53B9d485, is listed under
+    ///      `deprecated` in `deployments.json`. The address this build lands on is
+    ///      0x49869A11AC17eC316E8178D32a074E408B0A1365.
+    address internal constant VERIFIER = address(0);
 
     /// @notice `keccak256` of the verifier's CREATE2 init code (creation code ++ constructor args).
     bytes32 internal constant VERIFIER_INIT_CODE_HASH =
-        0xc5d48aa48027174b914255b3ed6e552fe6a9ac0b6e1cdcc2aae9182509f63305;
+        0x6f4dbddf660a332a2188928e5ae36a8eaaed674bc2dd0968c1895d4a92e00a2f;
 
     /// @notice Arachnid's deterministic deployment proxy, identical on every supported chain.
     address internal constant CREATE2_FACTORY = 0x4e59b44847b379578588920cA78FbF26c0B4956C;
