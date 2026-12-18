@@ -31,6 +31,35 @@ contract MolphaTestSignerTest is Test {
         return MolphaLib.Policy({sourceId: SOURCE, minSignatures: THRESHOLD, maxAge: MolphaLib.NO_MAX_AGE});
     }
 
+    /// @dev A provider round from the utility: `t - 1` nodes plus the provider, which the verifier
+    ///      and `MolphaLib`'s provenance checks accept for the provider's id.
+    function test_providerRound_verifiesAndNamesTheProvider() public {
+        signer.registerProvider(3, 77);
+        assertEq(signer.verifier().getTotalNodes(), 8, "a provider is not a node slot");
+
+        IVerifier.Attestation memory att =
+            signer.attestWithProvider(SOURCE, bytes32(uint256(42)), THRESHOLD, 3, uint64(block.timestamp) * 1000);
+        assertEq(att.signature.signersBitmap >> 64, uint256(1) << 3, "the provider bit");
+        assertEq(_popCount(att.signature.signersBitmap & type(uint64).max), THRESHOLD - 1, "t - 1 nodes");
+
+        harness.requireValid(v, att, _policy());
+        harness.requireProvenance(v, att, _policy(), 77);
+        (bool ok, uint8 code) = harness.verifyProvenance(v, att, 0, 78);
+        assertFalse(ok);
+        assertEq(code, MolphaLib.L_PROVIDER_ABSENT);
+
+        signer.removeProvider(3);
+        assertEq(signer.verifier().getTotalNodes(), 8);
+        vm.expectRevert(bytes("no provider in slot"));
+        signer.attestWithProvider(SOURCE, bytes32(uint256(42)), THRESHOLD, 3, uint64(block.timestamp) * 1000);
+    }
+
+    function _popCount(uint256 x) internal pure returns (uint256 n) {
+        for (; x != 0; x &= x - 1) {
+            ++n;
+        }
+    }
+
     function test_registersTheRequestedNodeCount() public view {
         assertEq(signer.nodeCount(), 8);
         assertEq(signer.verifier().getTotalNodes(), 8);

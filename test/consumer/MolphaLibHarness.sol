@@ -29,6 +29,25 @@ contract MolphaLibHarness {
         return v.isValid(att, p);
     }
 
+    // ---- provenance ----
+
+    function verifyProvenance(IVerifier v, IVerifier.Attestation calldata att, uint64 maxAge, uint32 providerId)
+        external
+        view
+        returns (bool ok, uint8 code)
+    {
+        return v.verifyProvenance(att, maxAge, providerId);
+    }
+
+    function requireProvenance(
+        IVerifier v,
+        IVerifier.Attestation calldata att,
+        MolphaLib.Policy calldata p,
+        uint32 providerId
+    ) external view {
+        v.requireProvenance(att, p, providerId);
+    }
+
     // ---- kind B ----
 
     function requireValidFields(

@@ -41,7 +41,7 @@ canonical encoding and hash it into this `bytes32` value.
 
 ## Signer bitmap
 
-`signersBitmap` identifies the nodes whose keys were included in the aggregate
+`signersBitmap` identifies the signers whose keys were included in the aggregate
 signature.
 
 - Key slots are zero-based.
@@ -49,10 +49,24 @@ signature.
 - Key slot `i` maps to bit `i`.
 - At most 256 slots can exist in a registry snapshot, so the bitmap fits
   in one `uint256`.
-- A bit on a hole (a removed node's empty slot) or past the last slot is invalid
+- Bits `0..63` are node slots. Bits `64..255` are provider slots: provider slot
+  `p` is bit `64 + p`. Provider slot 0 (bit 64) is reserved for the Molpha
+  signer, so registered providers take slots `1..191`.
+- Every set bit counts toward `signaturesRequired`, a provider bit as one signer
+  like a node bit. A provider round therefore carries `signaturesRequired - 1`
+  nodes and the provider; the signed `signaturesRequired` is the same as for a
+  committee round.
+- At most one provider bit may be set (`R_BAD_QUORUM`). This is checked before
+  the threshold: a bitmap with two provider bits is `R_BAD_QUORUM` whatever
+  `signaturesRequired` is.
+- A bit on a hole (a removed key's empty slot) or past the last slot is invalid
   (`R_BAD_QUORUM`), even if the aggregate signature would otherwise verify. Any
   other set of at least `signaturesRequired` live slots is valid: the verifier
-  does not check which nodes the round was assigned to.
+  does not check which nodes the round was assigned to, nor which provider a
+  source names. A consumer that needs one provider checks it with
+  `MolphaLib.verifyProvenance(verifier, att, maxAge, providerId)`, which returns
+  `L_PROVIDER_ABSENT` (`0xF4`) when the provider bit is missing or names a key
+  registered under another id at the attestation's registry version.
 
 Example:
 
@@ -119,8 +133,8 @@ challenge = keccak256(
 ```
 
 The aggregate public key is the plain elliptic-curve sum of the public keys for
-the signer indices present in `signersBitmap`, processed in ascending node-index
-order.
+the signer indices present in `signersBitmap`, provider bits included, processed
+in ascending slot order.
 
 ## Registration proof of possession
 
@@ -147,6 +161,18 @@ popMessage = keccak256(
 `addNode(...)`. Binding the proof to `verifierAddress` prevents replaying a proof
 of possession from one verifier deployment into another.
 
+Provider registration (`addProvider(slot, compressedPubKey, pop, id)`) signs the
+same construction over its own domain, so a node's proof never registers a
+provider and a provider's never registers a node:
+
+```text
+providerPopMessage = keccak256(
+  keccak256("MOLPHA_PROVIDER_POP_V1") ||
+  verifierAddress ||
+  compressedPubKey
+)
+```
+
 ## Verification outcomes
 
 `verify(...)` returns `true` only when the aggregate Schnorr signature is valid
@@ -158,8 +184,9 @@ All other outcomes return `false`, including:
 - Empty registry snapshot
 - `signaturesRequired == 0`
 - Empty `signersBitmap`
+- More than one set bit in `64..255` (two provider bits)
 - Fewer set bits than `signaturesRequired`
-- Any signer bit outside the selected group
+- A set bit on a hole or past the last slot
 - Zero signature or zero commitment
 - Signature scalar outside the secp256k1 scalar field
 - Aggregate public key at infinity

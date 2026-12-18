@@ -22,6 +22,7 @@ abstract contract VerifierTestBase is Test {
     bytes32 internal constant POP_DOMAIN = keccak256("MOLPHA_VERIFIER_V1");
     bytes32 internal constant MESSAGE_PREFIX = keccak256("MOLPHA_MESSAGE_V1");
     bytes32 internal constant TRANSITION_DOMAIN = keccak256("MOLPHA_REGISTRY_TRANSITION_V2");
+    bytes32 internal constant PROVIDER_TRANSITION_DOMAIN = keccak256("MOLPHA_PROVIDER_TRANSITION_V1");
     bytes32 internal constant GENESIS_ROOT = keccak256("MOLPHA_REGISTRY_GENESIS_V1");
     uint8 internal constant NEVER = 0;
     uint8 internal constant ACTIVE = 1;
@@ -37,6 +38,9 @@ abstract contract VerifierTestBase is Test {
         return uint64(secondsValue * 1000);
     }
     uint256 internal constant PREVIOUS_GRACE = 60;
+
+    /// @dev Bits 0..63 are nodes; provider slot `p` is bit and table index `64 + p`.
+    uint256 internal constant NODE_SLOTS = 64;
 
     Verifier internal verifier;
     uint256[] internal secrets;
@@ -97,6 +101,56 @@ abstract contract VerifierTestBase is Test {
             pubkeys.pop();
             secrets.pop();
         }
+    }
+
+    /// @dev Deterministic provider key `n`, far from the node keys (`_secret(1..)`).
+    function _providerSecret(uint256 n) internal pure returns (uint256) {
+        return MolphaSigLib.testSecret(10_000 + n);
+    }
+
+    /// @dev Adds a provider in `slot` under `id`, keyed `_providerSecret(slot)`, and mirrors its key
+    ///      at table index `64 + slot` (the gap up to it holes), so `_signedWithBitmap` can sign for it.
+    function _appendProvider(Verifier target, uint256 slot, uint32 id) internal returns (address key) {
+        return _appendProviderWithSecret(target, slot, id, _providerSecret(slot));
+    }
+
+    function _appendProviderWithSecret(Verifier target, uint256 slot, uint32 id, uint256 secret)
+        internal
+        returns (address key)
+    {
+        LibSecp256k1.Point memory pubkey = LibSecp256k1.mulAffine(LibSecp256k1.G(), secret);
+        bytes memory compressed = LibSecp256k1.compress(pubkey);
+        target.addProvider(
+            slot, compressed, MolphaSigLib.providerProofOfPossession(address(target), compressed, secret), id
+        );
+
+        uint256 index = NODE_SLOTS + slot;
+        while (pubkeys.length <= index) {
+            pubkeys.push(LibSecp256k1.Point(0, 0));
+            secrets.push(0);
+        }
+        pubkeys[index] = pubkey;
+        secrets[index] = secret;
+        key = pubkey.toAddress();
+    }
+
+    /// @dev Sign with exactly the mirrored keys of `bitmap`'s set bits, against the latest version.
+    function _signedWithBitmap(
+        Verifier target,
+        uint256 signaturesRequired,
+        uint256 bitmap,
+        bytes32 sourceId,
+        bytes32 value,
+        uint64 timestamp
+    ) internal view returns (IVerifier.Attestation memory) {
+        IVerifier.AttestationPayload memory payload = IVerifier.AttestationPayload({
+            value: value,
+            sourceId: sourceId,
+            registryVersion: uint32(target.getRegistryVersion()),
+            signaturesRequired: uint8(signaturesRequired),
+            timestamp: timestamp
+        });
+        return MolphaSigLib.buildAttestationWithBitmap(secrets, pubkeys, payload, bitmap);
     }
 
     function _message(IVerifier.AttestationPayload memory update, uint256 signersBitmap)
@@ -275,6 +329,31 @@ abstract contract VerifierTestBase is Test {
         root = keccak256(
             abi.encodePacked(
                 TRANSITION_DOMAIN, prevRoot, uint32(newVersion), commitment, uint16(nodeCount), uint40(activatesAtTs)
+            )
+        );
+    }
+
+    /// @dev The root a provider change publishes (`op` 3 added, 4 removed).
+    function _expectedProviderRoot(
+        bytes32 prevRoot,
+        uint256 newVersion,
+        uint8 op,
+        uint256 slot,
+        uint32 id,
+        LibSecp256k1.Point memory key,
+        uint256 activatesAtTs
+    ) internal pure returns (bytes32 root) {
+        root = keccak256(
+            abi.encodePacked(
+                PROVIDER_TRANSITION_DOMAIN,
+                prevRoot,
+                uint32(newVersion),
+                op,
+                uint8(slot),
+                id,
+                key.x,
+                key.y,
+                uint40(activatesAtTs)
             )
         );
     }

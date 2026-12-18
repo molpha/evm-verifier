@@ -178,9 +178,11 @@ contract VerifierAdminTest is VerifierTestBase {
     }
 
     function test_entryPacking_pointerSurvivesMaxHighFields() public {
-        // Boundary: nodeCount=256 must still resolve the SSTORE2 pointer.
-        _addNodes(verifier, 256);
-        assertEq(verifier.getTotalNodes(), 256);
+        // Boundary: the largest slot count (every node slot) must still resolve the SSTORE2 pointer,
+        // and a provider change keeps it.
+        _addNodes(verifier, 64);
+        _appendProvider(verifier, 191, 191);
+        assertEq(verifier.getTotalNodes(), 64);
 
         address pointer = verifier.getRegistryPointer();
         assertTrue(pointer != address(0));

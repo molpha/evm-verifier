@@ -26,6 +26,7 @@ library MolphaSigLib {
     error EmptySignerSet();
 
     bytes32 internal constant POP_DOMAIN = keccak256("MOLPHA_VERIFIER_V1");
+    bytes32 internal constant PROVIDER_POP_DOMAIN = keccak256("MOLPHA_PROVIDER_POP_V1");
     bytes32 internal constant MESSAGE_PREFIX = keccak256("MOLPHA_MESSAGE_V1");
 
     /// @notice Deterministic test private key for a 1-based slot.
@@ -77,13 +78,31 @@ library MolphaSigLib {
         revert CouldNotProduceSignature();
     }
 
-    /// @notice Schnorr proof of possession binding a key to one verifier deployment.
+    /// @notice Schnorr proof of possession binding a node key to one verifier deployment.
     function proofOfPossession(address verifierAddress, bytes memory compressedPubkey, uint256 secret)
         internal
         view
         returns (IVerifier.SchnorrProof memory proof)
     {
-        bytes32 digest = keccak256(abi.encodePacked(POP_DOMAIN, verifierAddress, compressedPubkey));
+        return _proofOfPossession(POP_DOMAIN, verifierAddress, compressedPubkey, secret);
+    }
+
+    /// @notice Schnorr proof of possession binding a provider key to one verifier deployment, for
+    ///         `Verifier.addProvider`. Same construction as a node's, over the provider domain.
+    function providerProofOfPossession(address verifierAddress, bytes memory compressedPubkey, uint256 secret)
+        internal
+        view
+        returns (IVerifier.SchnorrProof memory proof)
+    {
+        return _proofOfPossession(PROVIDER_POP_DOMAIN, verifierAddress, compressedPubkey, secret);
+    }
+
+    function _proofOfPossession(bytes32 domain, address verifierAddress, bytes memory compressedPubkey, uint256 secret)
+        private
+        view
+        returns (IVerifier.SchnorrProof memory proof)
+    {
+        bytes32 digest = keccak256(abi.encodePacked(domain, verifierAddress, compressedPubkey));
         LibSecp256k1.Point memory pubkey = LibSecp256k1.decompress(compressedPubkey);
         (bytes32 signature, address commitment) = sign(pubkey, secret, digest, 0);
         proof = IVerifier.SchnorrProof({signature: signature, commitment: commitment});

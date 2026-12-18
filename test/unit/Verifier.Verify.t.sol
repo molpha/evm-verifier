@@ -308,8 +308,9 @@ contract VerifierVerifyTest is VerifierTestBase {
         _assertVerifyFails(verifier, update, schnorr);
     }
 
-    function test_verify_bitmapBoundaries_nodesOneAnd256AndFullUint256Bitmap() public {
-        _addNodes(verifier, 256);
+    function test_verify_bitmapBoundaries_firstNodeLastProviderAndEveryNodePlusProvider() public {
+        _addNodes(verifier, 64);
+        _appendProvider(verifier, 191, 191);
 
         bytes32 edgeSourceId = bytes32("bitmap edge");
         IVerifier.AttestationPayload memory edgeUpdate = IVerifier.AttestationPayload({
@@ -333,33 +334,34 @@ contract VerifierVerifyTest is VerifierTestBase {
 
         _assertVerifyOk(verifier, edgeUpdate, edgeSchnorr);
 
-        // A u8 threshold tops out at 255; all 256 nodes sign, so the verifier still exercises a
-        // full uint256 bitmap.
-        bytes32 fullSourceId = bytes32("bitmap full");
-        IVerifier.AttestationPayload memory fullUpdate = IVerifier.AttestationPayload({
-            sourceId: fullSourceId,
-            registryVersion: uint32(verifier.getRegistryVersion()),
-            signaturesRequired: 255,
-            value: bytes32("full value"),
-            timestamp: _ms(1_700_000_011)
-        });
+        // Every node and the highest provider sign. An attestation carries at most one provider bit,
+        // so 65 signers is the most it can name, and the threshold may ask for all of them.
+        uint256 everyNodeAndOneProvider = uint256(type(uint64).max) | (uint256(1) << 255);
+        IVerifier.Attestation memory full = _signedWithBitmap(
+            verifier, 65, everyNodeAndOneProvider, bytes32("bitmap full"), bytes32("full value"), _ms(1_700_000_011)
+        );
+        (bool ok, uint8 code) = verifier.verify(full, 0);
+        assertTrue(ok);
+        assertEq(code, VerifyCodes.R_OK);
 
-        uint256 fullSecret;
-        for (uint256 i; i < secrets.length; ++i) {
-            fullSecret = addmod(fullSecret, secrets[i], LibSecp256k1.Q());
-        }
-        uint256[] memory allIndices = new uint256[](256);
-        for (uint256 i; i < 256; ++i) {
-            allIndices[i] = i;
-        }
-        LibSecp256k1.Point memory fullAggregate = _sumPubkeys(allIndices);
-        (bytes32 fullSignature, address fullCommitment) =
-            MolphaSigLib.sign(fullAggregate, fullSecret, _message(fullUpdate, type(uint256).max), 0);
-        IVerifier.SchnorrSignature memory fullSchnorr = IVerifier.SchnorrSignature({
-            signature: fullSignature, commitment: fullCommitment, signersBitmap: type(uint256).max
-        });
+        // 65 bits set: a threshold of 66 is out of reach.
+        full.payload.signaturesRequired = 66;
+        (ok, code) = verifier.verify(full, 0);
+        assertFalse(ok);
+        assertEq(code, VerifyCodes.R_MALFORMED);
 
-        _assertVerifyOk(verifier, fullUpdate, fullSchnorr);
+        // A second provider bit is refused, though the threshold would be met.
+        full.payload.signaturesRequired = 65;
+        full.signature.signersBitmap = everyNodeAndOneProvider | (uint256(1) << 100);
+        (ok, code) = verifier.verify(full, 0);
+        assertFalse(ok);
+        assertEq(code, VerifyCodes.R_BAD_QUORUM);
+
+        // The full word names every provider slot, and the reserved hole at bit 64.
+        full.signature.signersBitmap = type(uint256).max;
+        (ok, code) = verifier.verify(full, 0);
+        assertFalse(ok);
+        assertEq(code, VerifyCodes.R_BAD_QUORUM);
     }
 
     function test_verify_maxAgeZeroSkipsFreshness() public {

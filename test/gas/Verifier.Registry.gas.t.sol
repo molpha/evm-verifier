@@ -208,8 +208,8 @@ contract VerifierRegistryGasTest is VerifierTestBase {
             AddScenario({nodeCountBefore: 0, warm: true}),
             AddScenario({nodeCountBefore: 1, warm: true}),
             AddScenario({nodeCountBefore: 8, warm: true}),
-            AddScenario({nodeCountBefore: 254, warm: true}),
-            AddScenario({nodeCountBefore: 255, warm: false})
+            AddScenario({nodeCountBefore: 62, warm: true}),
+            AddScenario({nodeCountBefore: 63, warm: false})
         ];
 
         for (uint256 i; i < scenarios.length; ++i) {
@@ -226,10 +226,10 @@ contract VerifierRegistryGasTest is VerifierTestBase {
             RemoveScenario({nodeCount: 8, removeIndex: 7, secondRemoveIndex: 6, expectedSlots: 6, warm: true}),
             RemoveScenario({nodeCount: 8, removeIndex: 0, secondRemoveIndex: 1, expectedSlots: 8, warm: true}),
             RemoveScenario({nodeCount: 8, removeIndex: 4, secondRemoveIndex: 5, expectedSlots: 8, warm: true}),
-            RemoveScenario({nodeCount: 128, removeIndex: 4, secondRemoveIndex: 5, expectedSlots: 128, warm: true}),
-            RemoveScenario({nodeCount: 256, removeIndex: 255, secondRemoveIndex: 254, expectedSlots: 254, warm: true}),
-            RemoveScenario({nodeCount: 256, removeIndex: 0, secondRemoveIndex: 1, expectedSlots: 256, warm: true}),
-            RemoveScenario({nodeCount: 256, removeIndex: 128, secondRemoveIndex: 129, expectedSlots: 256, warm: true})
+            RemoveScenario({nodeCount: 32, removeIndex: 4, secondRemoveIndex: 5, expectedSlots: 32, warm: true}),
+            RemoveScenario({nodeCount: 64, removeIndex: 63, secondRemoveIndex: 62, expectedSlots: 62, warm: true}),
+            RemoveScenario({nodeCount: 64, removeIndex: 0, secondRemoveIndex: 1, expectedSlots: 64, warm: true}),
+            RemoveScenario({nodeCount: 64, removeIndex: 32, secondRemoveIndex: 33, expectedSlots: 64, warm: true})
         ];
 
         for (uint256 i; i < scenarios.length; ++i) {
@@ -237,13 +237,13 @@ contract VerifierRegistryGasTest is VerifierTestBase {
         }
     }
 
-    /// @dev Fills a hole in a table that is already full (256 slots), which is only possible
+    /// @dev Fills a hole in a node segment that is already full (64 slots), which is only possible
     ///      because a removal left one. Measured cold, once.
     function testGas_addIntoHoleScenarios() public {
         _runAddIntoHole(8, 3);
-        _runAddIntoHole(256, 0);
-        _runAddIntoHole(256, 128);
-        _runAddIntoHole(256, 254);
+        _runAddIntoHole(64, 0);
+        _runAddIntoHole(64, 32);
+        _runAddIntoHole(64, 62);
     }
 
     function _runAddIntoHole(uint256 slots, uint256 hole) internal {
