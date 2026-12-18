@@ -308,7 +308,7 @@ contract VerifierVerifyTest is VerifierTestBase {
         _assertVerifyFails(verifier, update, schnorr);
     }
 
-    function test_verify_bitmapBoundaries_nodesOneAnd256AndFullUint256Bitmap() public {
+    function test_verify_bitmapBoundaries_firstNodeLastProviderAndEveryNodePlusProvider() public {
         _addNodes(verifier, 64);
         _appendProvider(verifier, 191, 191);
 

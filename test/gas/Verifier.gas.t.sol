@@ -117,12 +117,12 @@ contract VerifierGasTest is VerifierTestBase {
         Scenario[7] memory scenarios = [
             // Scenario({nodeCount: 1, threshold: 1}),
             Scenario({nodeCount: 8, threshold: 5}),
-            Scenario({nodeCount: 256, threshold: 1}),
-            Scenario({nodeCount: 256, threshold: 5}),
-            Scenario({nodeCount: 256, threshold: 9}),
-            Scenario({nodeCount: 256, threshold: 18}),
-            Scenario({nodeCount: 256, threshold: 32}),
-            Scenario({nodeCount: 256, threshold: 64})
+            Scenario({nodeCount: 64, threshold: 1}),
+            Scenario({nodeCount: 64, threshold: 5}),
+            Scenario({nodeCount: 64, threshold: 9}),
+            Scenario({nodeCount: 64, threshold: 18}),
+            Scenario({nodeCount: 64, threshold: 32}),
+            Scenario({nodeCount: 64, threshold: 64})
         ];
 
         for (uint256 i; i < scenarios.length; ++i) {

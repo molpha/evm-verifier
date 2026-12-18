@@ -19,12 +19,12 @@ library MolphaAddresses {
     ///      slots in the signers bitmap, `addProvider` / `removeProvider`, `providerIdAt`) is
     ///      deployed. The stable-slots deployment, 0xae75409cb23EB85023d23A7AE37B322e53B9d485, is listed under
     ///      `deprecated` in `deployments.json`. The address this build lands on is
-    ///      0x49869A11AC17eC316E8178D32a074E408B0A1365.
+    ///      0x56d48802472D9b68a978520c149CA2b33E7083FA.
     address internal constant VERIFIER = address(0);
 
     /// @notice `keccak256` of the verifier's CREATE2 init code (creation code ++ constructor args).
     bytes32 internal constant VERIFIER_INIT_CODE_HASH =
-        0x6f4dbddf660a332a2188928e5ae36a8eaaed674bc2dd0968c1895d4a92e00a2f;
+        0xf5d072697b21f7ea581dda4ae486a60685230899430349bfe810ae3413527b17;
 
     /// @notice Arachnid's deterministic deployment proxy, identical on every supported chain.
     address internal constant CREATE2_FACTORY = 0x4e59b44847b379578588920cA78FbF26c0B4956C;

@@ -68,10 +68,15 @@ contract Verifier is IVerifier, Ownable {
 
     uint256 private registryVersionCount;
 
-    /// @inheritdoc IVerifier
-    mapping(address key => uint8 status) public providerStatus;
-    /// @dev Provider key -> `id + 1`, kept after removal (0 = never a provider).
-    mapping(address key => uint64 idPlusOne) private providerIdPlusOne;
+    /// @dev A provider key's status (`NEVER` | `ACTIVE` | `RETIRED`) and id, packed in one slot.
+    ///      The id stays after removal: older versions still hold the key in their table.
+    struct ProviderRecord {
+        uint8 status;
+        uint32 id;
+    }
+
+    /// @dev Provider key -> its record (status `NEVER` = never a provider).
+    mapping(address key => ProviderRecord record) private providerRecords;
     /// @dev Provider ids ever registered. Ids are never reused.
     mapping(uint32 id => bool used) private providerIdUsed;
 
@@ -157,7 +162,7 @@ contract Verifier is IVerifier, Ownable {
         address node = pubkey.toAddress();
         if (node == address(0)) revert ZeroAddress();
         // A key is a node or a provider, never both, and never comes back.
-        if (nodeStatus[node] != NEVER || providerStatus[node] != NEVER) revert NodeNotEligible();
+        if (nodeStatus[node] != NEVER || providerRecords[node].status != NEVER) revert NodeNotEligible();
 
         uint256 registryVersion = registryVersionCount;
         uint256 entry = registryEntries[registryVersion];
@@ -202,7 +207,7 @@ contract Verifier is IVerifier, Ownable {
         if (pubkey.isZeroPoint()) revert InvalidPublicKey();
         address key = pubkey.toAddress();
         if (key == address(0)) revert ZeroAddress();
-        if (nodeStatus[key] != NEVER || providerStatus[key] != NEVER) revert ProviderNotEligible();
+        if (nodeStatus[key] != NEVER || providerRecords[key].status != NEVER) revert ProviderNotEligible();
         if (providerIdUsed[id]) revert ProviderIdTaken();
 
         uint256 registryVersion = registryVersionCount;
@@ -227,8 +232,7 @@ contract Verifier is IVerifier, Ownable {
 
         _publishRegistryTransition(registryVersion, newPointer, newCount, keysBlob, OP_ADD_PROVIDER);
 
-        providerStatus[key] = ACTIVE;
-        providerIdPlusOne[key] = uint64(id) + 1;
+        providerRecords[key] = ProviderRecord({status: ACTIVE, id: id});
         providerIdUsed[id] = true;
 
         emit LogProviderAdded(key, id, slot, newPointer);
@@ -247,7 +251,8 @@ contract Verifier is IVerifier, Ownable {
         if (pubkey.isZeroPoint()) revert ProviderNotFound();
         address key = pubkey.toAddress();
 
-        providerStatus[key] = RETIRED;
+        ProviderRecord storage record = providerRecords[key];
+        record.status = RETIRED;
 
         uint256 newCount = keysBlob.clearPubkey(index);
         address newPointer = SSTORE2.write(keysBlob);
@@ -255,7 +260,7 @@ contract Verifier is IVerifier, Ownable {
         _publishRegistryTransition(registryVersion, newPointer, newCount, keysBlob, OP_REMOVE_PROVIDER);
 
         // The id stays with the key: older versions still hold it in their table.
-        emit LogProviderRemoved(key, uint32(providerIdPlusOne[key] - 1), slot, newPointer);
+        emit LogProviderRemoved(key, record.id, slot, newPointer);
     }
 
     // -------------------------------------------------------------------------
@@ -317,11 +322,15 @@ contract Verifier is IVerifier, Ownable {
     }
 
     /// @inheritdoc IVerifier
+    function providerStatus(address key) external view returns (uint8) {
+        return providerRecords[key].status;
+    }
+
+    /// @inheritdoc IVerifier
     function providerIdOfKey(address key) public view returns (bool known, uint32 id) {
-        uint64 stored = providerIdPlusOne[key];
-        if (stored == 0) return (false, 0);
-        // forge-lint: disable-next-line(unsafe-typecast)
-        return (true, uint32(stored - 1));
+        ProviderRecord memory record = providerRecords[key];
+        if (record.status == NEVER) return (false, 0);
+        return (true, record.id);
     }
 
     /// @inheritdoc IVerifier

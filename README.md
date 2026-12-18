@@ -69,7 +69,7 @@ For aggregate verification, the verifier:
 
 ### `verify` gas metrics
 
-Measured with `FOUNDRY_PROFILE=gas forge test -vv --match-contract VerifierGasTest` using the repository Foundry
+Measured with `FOUNDRY_PROFILE=gas forge test -vv --match-contract VerifierGasTest` (Foundry 1.7.1) using the repository Foundry
 settings: Solidity `0.8.31`, Cancun EVM, IR compilation, optimizer enabled with one million runs.
 
 The table below isolates the number of submitted aggregate signers. `Total` includes the
@@ -77,17 +77,35 @@ measured execution gas, calldata gas, and the `21,000` base transaction gas.
 
 | Active nodes | Signers | Execution | Calldata | Total |
 | ---: | ---: | ---: | ---: | ---: |
-| 8 | 5 | 13,979 | 2,308 | 37,287 |
-| 256 | 1 | 9,251 | 2,320 | 32,571 |
-| 256 | 5 | 15,428 | 2,344 | 38,772 |
-| 256 | 9 | 19,921 | 2,392 | 43,313 |
-| 256 | 18 | 29,782 | 2,488 | 53,270 |
-| 256 | 32 | 44,834 | 2,524 | 68,358 |
-| 256 | 64 | 80,724 | 2,644 | 104,368 |
+| 8 | 5 | 13,334 | 2,344 | 36,678 |
+| 64 | 1 | 8,263 | 2,344 | 31,607 |
+| 64 | 5 | 14,116 | 2,344 | 37,460 |
+| 64 | 9 | 18,133 | 2,344 | 41,477 |
+| 64 | 18 | 26,686 | 2,368 | 50,054 |
+| 64 | 32 | 39,779 | 2,380 | 63,159 |
+| 64 | 64 | 69,196 | 2,428 | 92,624 |
 
 These are warm-state figures: the benchmark calls `verify` twice and reports the second call. A first-in-block
-transaction additionally pays a cold-access surcharge of roughly `2,000`–`5,300` gas — one cold `SLOAD` for the
-registry entry and one cold account access for the key blob.
+transaction additionally pays a cold-access surcharge of roughly `2,000`–`3,100` gas — one cold `SLOAD` for the
+registry entry and one cold account access for the key blob. Calldata varies by a few dozen gas with the zero
+bytes of each random signature.
+
+A provider round costs what a node round of the same size costs: on a 12-node registry with a provider,
+4 nodes + the provider verify for 12,239 gas warm against 12,238 for 5 nodes (provider slot 1; 12,289 against
+12,288 for slot 191). The provider bit adds one point read from the same key blob.
+
+Registry mutations rewrite the whole key blob, and a provider in slot `p` makes the blob `65 + p` slots long.
+So a provider's slot sets the cost of every later node or provider mutation (`test/gas/Verifier.Provider.gas.t.sol`,
+12 nodes, cold execution gas):
+
+| Operation | No provider | Provider slot 1 | Provider slot 191 |
+| --- | ---: | ---: | ---: |
+| `addProvider` | — | 1,012,171 | 3,452,909 |
+| `removeProvider` | — | 275,718 | 298,261 |
+| `addNode` (12th node) | 296,203 | 989,655 | 3,430,271 |
+| `removeNode` (slot 4) | 268,867 | 962,301 | 3,402,887 |
+
+Assign provider slots from 1 upward to keep registry mutations cheap; `verify` is unaffected by the slot.
 
 ## Contracts
 
@@ -242,7 +260,7 @@ Gas probes live under `test/gas/` and are excluded from the default profile:
 FOUNDRY_PROFILE=gas forge test -vv
 ```
 
-The coverage profile excludes two 256-node boundary tests that remain covered by
+The coverage profile excludes two full-table boundary tests (64 nodes + provider slot 191) that remain covered by
 the normal test suite but exceed Foundry's instrumentation gas ceiling under
 `forge coverage`.
 

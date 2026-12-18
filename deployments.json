@@ -4,7 +4,7 @@
     "salt": "0x1a13ffd79d1e3978d58b0c0917160c77790755e53333227fc04e68f2963e93cc",
     "create2Factory": "0x4e59b44847b379578588920cA78FbF26c0B4956C",
     "initialProtocolAdmin": "0x6c6bCc50dDAA6884125e1060DCd6363F8866380A",
-    "initCodeHash": "0x6f4dbddf660a332a2188928e5ae36a8eaaed674bc2dd0968c1895d4a92e00a2f",
+    "initCodeHash": "0xf5d072697b21f7ea581dda4ae486a60685230899430349bfe810ae3413527b17",
     "address": "0x0000000000000000000000000000000000000000",
     "status": "provisional",
     "chains": {}
@@ -14,7 +14,7 @@
       "address": "0xae75409cb23EB85023d23A7AE37B322e53B9d485",
       "reason": "Stable-slots verifier without provider signers: every bitmap bit is a node slot (up to 256 nodes), no provider registry, no providerIdAt for MolphaLib.verifyProvenance.",
       "chains": ["97", "43113", "84532", "421614", "11155111"],
-      "migrate": "Repoint to the address published under .verifier once the provider-signer verifier is deployed. It would land on 0x49869A11AC17eC316E8178D32a074E408B0A1365 with the pinned salt and admin."
+      "migrate": "Repoint to the address published under .verifier once the provider-signer verifier is deployed. It would land on 0x56d48802472D9b68a978520c149CA2b33E7083FA with the pinned salt and admin."
     },
     {
       "address": "0xA6e49A3A1caf3E110cC04765B934C8FF118C2568",
