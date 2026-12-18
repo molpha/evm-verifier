@@ -35,7 +35,7 @@ contract MolphaTestSignerTest is Test {
     ///      and `MolphaLib`'s provenance checks accept for the provider's id.
     function test_providerRound_verifiesAndNamesTheProvider() public {
         signer.registerProvider(3, 77);
-        assertEq(signer.verifier().getTotalNodes(), 64 + 3 + 1);
+        assertEq(signer.verifier().getTotalNodes(), 8, "a provider is not a node slot");
 
         IVerifier.Attestation memory att =
             signer.attestWithProvider(SOURCE, bytes32(uint256(42)), THRESHOLD, 3, uint64(block.timestamp) * 1000);
@@ -49,7 +49,7 @@ contract MolphaTestSignerTest is Test {
         assertEq(code, MolphaLib.L_PROVIDER_ABSENT);
 
         signer.removeProvider(3);
-        assertEq(signer.verifier().getTotalNodes(), 8, "trimmed back to the last node");
+        assertEq(signer.verifier().getTotalNodes(), 8);
         vm.expectRevert(bytes("no provider in slot"));
         signer.attestWithProvider(SOURCE, bytes32(uint256(42)), THRESHOLD, 3, uint64(block.timestamp) * 1000);
     }

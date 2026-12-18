@@ -33,31 +33,9 @@ library PubkeyBlobLib {
         }
     }
 
-    /// @dev A copy of `pubKeys` grown to `newLength` points, the new tail all holes (the zero point).
-    ///      Unlike `addPubkey` this allocates a fresh blob, so it does not depend on `pubKeys` being the
-    ///      latest memory allocation. `newLength` must be at least the current length.
-    function grown(bytes memory pubKeys, uint256 newLength) internal pure returns (bytes memory out) {
-        uint256 oldLength = getNodesLength(pubKeys);
-        // `new bytes` is zero-filled, which is what makes the tail holes.
-        out = new bytes(ARRAY_LENGTH_OFFSET + newLength * POINT_SIZE);
-        assembly ("memory-safe") {
-            // The ABI offset word, the old length word (overwritten below), and the old points.
-            mcopy(add(out, 0x20), add(pubKeys, 0x20), add(0x40, mul(oldLength, POINT_SIZE)))
-            mstore(add(out, ARRAY_LENGTH_OFFSET), newLength)
-        }
-    }
-
     /// @dev Index of the lowest hole (a zero point), or the array length when there is none.
     function firstFreeSlot(bytes memory pubKeys) internal pure returns (uint256 slot) {
-        return firstFreeSlotBelow(pubKeys, type(uint256).max);
-    }
-
-    /// @dev Index of the lowest hole among the first `limit` slots, else `min(length, limit)`: the
-    ///      slot after the last when the table is shorter than `limit`, or `limit` itself when the
-    ///      first `limit` slots are all live. Nodes search below 64 so they never land on a provider bit.
-    function firstFreeSlotBelow(bytes memory pubKeys, uint256 limit) internal pure returns (uint256 slot) {
         uint256 length = getNodesLength(pubKeys);
-        if (length > limit) length = limit;
         assembly ("memory-safe") {
             let head := add(pubKeys, POINTS_HEAD_OFFSET)
             for { slot := 0 } lt(slot, length) { slot := add(slot, 1) } {

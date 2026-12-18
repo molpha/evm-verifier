@@ -18,7 +18,7 @@ library VerifierLib {
 
     /// @dev Packed registry entry (registry-v2):
     ///      bits   0..159   SSTORE2 pointer
-    ///      bits 160..168   nodeCount (9): key slots in the blob, holes included
+    ///      bits 160..168   nodeCount (9): node key slots in the blob, holes included (at most 64)
     ///      bits 169..195   reserved (27)
     ///      bits 196..235   activatesAt unix seconds (40)
     ///      bit  236         isLatest (1)
@@ -65,15 +65,20 @@ library VerifierLib {
         }
     }
 
-    /// @dev Sum the public keys of every set bit in `signersBitmap`.
+    /// @dev Sum the node keys of every set bit in `nodeBits`, plus the seed key when there is one.
     ///      `entry` is the packed registry slot; its low 160 bits are the SSTORE2 pointer
     ///      (extcodecopy truncates the upper fields automatically).
     ///      One assembly loop fuses: lowest-bit scan, key load, and Jacobian EC addition.
+    ///      `nodeBits` and the seed may not both be empty.
     /// @return aggPubKey The coalition key, or the zero point when the sum is the point at infinity.
     /// @return valid False when a set bit names no live node: it is past the last slot or on a hole,
     ///         and either reads as the zero point, which is no key. This is the bitmap's only bound
-    ///         check, so it must run for every set bit.
-    function aggregatePubKey(uint256 entry, uint256 signersBitmap)
+    ///         check for node bits, so it must run for every set bit.
+    /// @param nodeBits The node bits of the signers bitmap only (bits 0..63)
+    /// @param seedX The x of a key already resolved outside the blob (the provider's), or 0 for none.
+    ///        No secp256k1 point has x = 0, so 0 cannot be a key.
+    /// @param seedY That key's y
+    function aggregatePubKey(uint256 entry, uint256 nodeBits, uint256 seedX, uint256 seedY)
         internal
         view
         returns (LibSecp256k1.Point memory aggPubKey, bool valid)
@@ -122,7 +127,7 @@ library VerifierLib {
             }
 
             let P := 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
-            let rem := signersBitmap
+            let rem := nodeBits
 
             // Mixed Jacobian+affine step: handles infinity, cancellation, doubling, and madd-2007-bl.
             function addMixed(x1, y1, z1, px, py, p) -> x3, y3, z3 {
@@ -174,11 +179,19 @@ library VerifierLib {
                 z3 := 0
             }
 
-            // Seed accumulator with the first signer (affine: z = 1).
-            ax, ay := readLowestKey(entry, rem)
-            vacant := iszero(or(ax, ay))
+            // Seed the accumulator (affine: z = 1) with the key resolved outside the blob, or else
+            // with the first node signer.
+            switch seedX
+            case 0 {
+                ax, ay := readLowestKey(entry, rem)
+                vacant := iszero(or(ax, ay))
+                rem := and(rem, sub(rem, 1)) // clear lowest bit
+            }
+            default {
+                ax := seedX
+                ay := seedY
+            }
             az := 1
-            rem := and(rem, sub(rem, 1)) // clear lowest bit
 
             for {} rem {} {
                 let px, py := readLowestKey(entry, rem)

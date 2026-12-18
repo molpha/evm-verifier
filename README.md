@@ -27,7 +27,7 @@ This repository contains the on-chain verification layer only. It does not aggre
 - One 256-bit signer bitmap: up to 64 oracle nodes (bits 0..63) and up to 191 provider signers (bit `64 + p` is provider slot `p`, slots 1..191; slot 0 is reserved for the Molpha signer).
 - A provider signer is a data provider's own key co-signing the same aggregate. Its bit counts toward `signaturesRequired` like a node bit, so a provider round is `signaturesRequired - 1` nodes plus the provider, and an attestation may carry at most one provider bit. `MolphaLib.verifyProvenance` / `requireProvenance` check that the bit belongs to the provider a consumer expects, by its stable id.
 - Node registration requires a Schnorr proof-of-possession over the node's compressed secp256k1 public key; provider registration (`addProvider(slot, key, pop, id)`) uses the same proof over its own domain, `MOLPHA_PROVIDER_POP_V1`.
-- Every registry mutation creates an immutable SSTORE2-backed public-key snapshot.
+- Every node change creates an immutable SSTORE2-backed snapshot of the node keys. Provider keys are kept apart, one record per provider slot naming the versions its key signs for, so a provider change does not copy the node keys and a node change does not copy the provider keys.
 - Historical registry versions remain verifiable after later node additions or removals.
 - A node keeps its key slot (its signer bit) for as long as it is registered: removing a node leaves a hole instead of moving another node into it.
 - Committee selection is not part of verification. Gateways and nodes pick which nodes run a round (load balancing); any `signaturesRequired` registered nodes may sign.
@@ -48,7 +48,22 @@ The registry stores public keys as ABI-encoded `LibSecp256k1.Point[]` blobs writ
 - `addNode` puts the key in the lowest hole, or appends it when there is none, writes a new blob, publishes a new registry version, and chains a new `registryRoot`. `LogNodeAdded` reports the slot.
 - `removeNode` zeroes the key's slot, trims trailing holes, writes a new blob, publishes a new registry version, and chains a new `registryRoot`.
 - No node moves when another is removed. A slot is only reused by a node added later, and a version is immutable, so a bit means the same node for as long as a version verifies.
-- The slot count (`getTotalNodes()`) includes holes; the 256-slot cap is on slots, so a full table accepts a node only if it has a hole.
+- The slot count (`getTotalNodes()`) includes holes and covers nodes only; the 64-slot cap is on slots, so a full table accepts a node only if it has a hole.
+
+### Provider records
+
+Provider keys are not in the node blob. Each provider slot `p` (bit `64 + p`) has a record:
+
+- `providerHeads[p]` is one packed word: the SSTORE2 pointer to the key's `x ‖ y` (bits 0..159), the provider id (160..191), the version it was added at (`fromVersion`, 192..223) and the version it was removed at (`toVersion`, 224..255, 0 while it is live). A record covers version `v` when `fromVersion ≤ v` and (`toVersion == 0` or `v < toVersion`).
+- `providerHistory[p]` holds the slot's earlier records, oldest first. `addProvider` on a slot whose key was removed pushes the closed head there.
+- `addProvider(slot, key, pop, id)` takes an empty slot, writes the key once, and publishes a version that reuses the previous version's node blob and node count. `removeProvider(slot)` closes the head at the new version; the key and its id stay readable for the versions it covered.
+- `verify` reads the provider bit's record covering the attestation's version: the head, else the history walked back newest first. A provider bit that no record covers is `R_BAD_QUORUM`. Node bits are read from the version's blob as before.
+
+A provider transition chains the registry root over its own preimage:
+`keccak256("MOLPHA_PROVIDER_TRANSITION_V1" ‖ prevRoot ‖ u32 version ‖ u8 op ‖ u8 slot ‖ u32 id ‖ x ‖ y ‖ u40 activatesAt)`
+(`op` 1 = add, 2 = remove). Node transitions keep the registry-v2 preimage
+(`"MOLPHA_REGISTRY_TRANSITION_V2"`, prevRoot, version, blob commitment, u16 node count, u40 activatesAt). The provider
+preimage is provisional until the registry-sync spec defines the provider term.
 
 ### Committee selection
 
@@ -77,35 +92,40 @@ measured execution gas, calldata gas, and the `21,000` base transaction gas.
 
 | Active nodes | Signers | Execution | Calldata | Total |
 | ---: | ---: | ---: | ---: | ---: |
-| 8 | 5 | 13,334 | 2,344 | 36,678 |
-| 64 | 1 | 8,263 | 2,344 | 31,607 |
-| 64 | 5 | 14,116 | 2,344 | 37,460 |
-| 64 | 9 | 18,133 | 2,344 | 41,477 |
-| 64 | 18 | 26,686 | 2,368 | 50,054 |
-| 64 | 32 | 39,779 | 2,380 | 63,159 |
-| 64 | 64 | 69,196 | 2,428 | 92,624 |
+| 8 | 5 | 13,478 | 2,344 | 36,822 |
+| 64 | 1 | 8,407 | 2,344 | 31,751 |
+| 64 | 5 | 14,260 | 2,344 | 37,604 |
+| 64 | 9 | 18,277 | 2,344 | 41,621 |
+| 64 | 18 | 26,830 | 2,368 | 50,198 |
+| 64 | 32 | 39,923 | 2,380 | 63,303 |
+| 64 | 64 | 69,340 | 2,428 | 92,768 |
 
 These are warm-state figures: the benchmark calls `verify` twice and reports the second call. A first-in-block
 transaction additionally pays a cold-access surcharge of roughly `2,000`–`3,100` gas — one cold `SLOAD` for the
 registry entry and one cold account access for the key blob. Calldata varies by a few dozen gas with the zero
 bytes of each random signature.
 
-A provider round costs what a node round of the same size costs: on a 12-node registry with a provider,
-4 nodes + the provider verify for 12,239 gas warm against 12,238 for 5 nodes (provider slot 1; 12,289 against
-12,288 for slot 191). The provider bit adds one point read from the same key blob.
+Node-only rounds pay about 144 gas for the provider check. A provider round reads the slot's record and its key
+pointer on top of the node keys (`test/gas/Verifier.Provider.gas.t.sol`, 12 nodes, provider id 7, execution gas):
 
-Registry mutations rewrite the whole key blob, and a provider in slot `p` makes the blob `65 + p` slots long.
-So a provider's slot sets the cost of every later node or provider mutation (`test/gas/Verifier.Provider.gas.t.sol`,
-12 nodes, cold execution gas):
+| Round | Cold | Warm |
+| --- | ---: | ---: |
+| 5 nodes (reference) | 14,367 | 12,382 |
+| 4 nodes + provider | 16,860 | 12,876 |
+| 4 nodes + provider, a version 1 history entry back | 23,823 | — |
+| 4 nodes + provider, a version 2 history entries back | 26,222 | — |
+| `providerIdAt` | 5,696 | 1,712 |
+| `verifyProvenance` via a consumer | 21,026 | 17,043 |
+
+A round at the version of an older key in a reused slot walks the slot's history back, one cold slot read and
+one cold key read per entry. Registry changes no longer depend on the provider's slot:
 
 | Operation | No provider | Provider slot 1 | Provider slot 191 |
 | --- | ---: | ---: | ---: |
-| `addProvider` | — | 1,012,171 | 3,452,909 |
-| `removeProvider` | — | 275,718 | 298,261 |
-| `addNode` (12th node) | 296,203 | 989,655 | 3,430,271 |
-| `removeNode` (slot 4) | 268,867 | 962,301 | 3,402,887 |
-
-Assign provider slots from 1 upward to keep registry mutations cheap; `verify` is unaffected by the slot.
+| `addProvider` | — | 185,852 | 185,931 |
+| `removeProvider` | — | 74,685 | 74,685 |
+| `addNode` (12th node) | 296,247 | 296,247 | 296,247 |
+| `removeNode` (slot 4) | 268,848 | 268,848 | 268,848 |
 
 ## Contracts
 
@@ -260,7 +280,7 @@ Gas probes live under `test/gas/` and are excluded from the default profile:
 FOUNDRY_PROFILE=gas forge test -vv
 ```
 
-The coverage profile excludes two full-table boundary tests (64 nodes + provider slot 191) that remain covered by
+The coverage profile excludes two full-table boundary tests (64 nodes, one with a provider in slot 191) that remain covered by
 the normal test suite but exceed Foundry's instrumentation gas ceiling under
 `forge coverage`.
 

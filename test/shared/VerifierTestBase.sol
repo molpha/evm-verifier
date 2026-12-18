@@ -22,6 +22,7 @@ abstract contract VerifierTestBase is Test {
     bytes32 internal constant POP_DOMAIN = keccak256("MOLPHA_VERIFIER_V1");
     bytes32 internal constant MESSAGE_PREFIX = keccak256("MOLPHA_MESSAGE_V1");
     bytes32 internal constant TRANSITION_DOMAIN = keccak256("MOLPHA_REGISTRY_TRANSITION_V2");
+    bytes32 internal constant PROVIDER_TRANSITION_DOMAIN = keccak256("MOLPHA_PROVIDER_TRANSITION_V1");
     bytes32 internal constant GENESIS_ROOT = keccak256("MOLPHA_REGISTRY_GENESIS_V1");
     uint8 internal constant NEVER = 0;
     uint8 internal constant ACTIVE = 1;
@@ -328,6 +329,31 @@ abstract contract VerifierTestBase is Test {
         root = keccak256(
             abi.encodePacked(
                 TRANSITION_DOMAIN, prevRoot, uint32(newVersion), commitment, uint16(nodeCount), uint40(activatesAtTs)
+            )
+        );
+    }
+
+    /// @dev The root a provider change publishes (`op` 3 added, 4 removed).
+    function _expectedProviderRoot(
+        bytes32 prevRoot,
+        uint256 newVersion,
+        uint8 op,
+        uint256 slot,
+        uint32 id,
+        LibSecp256k1.Point memory key,
+        uint256 activatesAtTs
+    ) internal pure returns (bytes32 root) {
+        root = keccak256(
+            abi.encodePacked(
+                PROVIDER_TRANSITION_DOMAIN,
+                prevRoot,
+                uint32(newVersion),
+                op,
+                uint8(slot),
+                id,
+                key.x,
+                key.y,
+                uint40(activatesAtTs)
             )
         );
     }

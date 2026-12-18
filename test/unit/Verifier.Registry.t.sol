@@ -251,23 +251,25 @@ contract VerifierRegistryTest is VerifierTestBase {
     function test_addNode_neverTakesAProviderSlot() public {
         _addNodes(verifier, 64);
         _appendProvider(verifier, 1, 1);
-        assertEq(verifier.getTotalNodes(), 66);
+        assertEq(verifier.getTotalNodes(), 64, "a provider is not in the node table");
 
-        // The reserved provider slot 0 (bit 64) is a hole, yet not a node's.
+        // Bit 64 (the reserved provider slot 0) is no node slot.
         _expectFullRegistryRevert(_secret(1001));
     }
 
-    /// @dev With a provider in the table, the node holes below 64 are where new nodes go.
-    function test_addNode_fillsTheNodeGapBelowAProvider() public {
+    /// @dev Provider keys live apart: a node appends after the last node, and the blob holds nodes only.
+    function test_addNode_appendsAfterTheLastNodeBesideAProvider() public {
         _addNodes(verifier, 3);
         _appendProvider(verifier, 2, 2);
-        assertEq(verifier.getTotalNodes(), 67);
+        assertEq(verifier.getTotalNodes(), 3);
 
         _appendNode(verifier, 4);
         bytes memory blob = SSTORE2.read(verifier.getRegistryPointer());
+        assertEq(blob.getNodesLength(), 4, "nodes only");
         assertEq(blob.getNode(3).x, pubkeys[pubkeys.length - 1].x, "the new node takes slot 3");
-        assertEq(verifier.getTotalNodes(), 67, "the table does not grow");
-        assertEq(blob.getNode(66).x, LibSecp256k1.mulAffine(LibSecp256k1.G(), _providerSecret(2)).x);
+        (bool known, uint32 id) = verifier.providerIdAt(verifier.getRegistryVersion(), 2);
+        assertTrue(known, "the provider carries over to the node's version");
+        assertEq(id, 2);
     }
 
     function _expectFullRegistryRevert(uint256 secret) internal {
@@ -450,14 +452,13 @@ contract VerifierRegistryTest is VerifierTestBase {
 
     /// @dev A provider above the node segment holds the table open: removing the last node leaves a
     ///      hole, and the provider keeps its slot.
-    function test_removeNode_belowAProviderLeavesAHoleAndNoTrim() public {
+    function test_removeNode_besideAProviderTrimsTheNodeTable() public {
         _addNodes(verifier, 5);
         _appendProvider(verifier, 1, 1);
         _removeNode(verifier, 4);
-        assertEq(verifier.getTotalNodes(), 66, "the provider at bit 65 still ends the table");
-        bytes memory blob = SSTORE2.read(verifier.getRegistryPointer());
-        assertEq(blob.getNode(4).x | blob.getNode(4).y, 0);
-        assertEq(blob.getNode(65).x, pubkeys[65].x);
+        assertEq(verifier.getTotalNodes(), 4, "the last node's slot is trimmed; the provider is apart");
+        (bool known,) = verifier.providerIdAt(verifier.getRegistryVersion(), 1);
+        assertTrue(known, "the provider carries over");
     }
 
     function _recordRegistryPointer(Verifier target) internal {

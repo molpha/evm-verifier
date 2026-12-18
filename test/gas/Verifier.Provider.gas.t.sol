@@ -13,9 +13,11 @@ import {VerifierTestBase} from "../shared/VerifierTestBase.sol";
 
 /// @dev Provider-signer gas. Run with `FOUNDRY_PROFILE=gas forge test -vv --match-contract VerifierProviderGasTest`.
 ///
-///      Every scenario starts from 12 nodes. A provider slot sets the key table's length (`65 + slot`
-///      slots), and every later registry mutation rewrites the whole table, so node operations are
-///      measured with no provider, a provider in slot 1 and a provider in slot 191.
+///      Every scenario starts from 12 nodes. Provider keys live apart from the node blob, so node
+///      operations should cost the same with no provider, a provider in slot 1 and one in slot 191;
+///      they are measured in all three to show it. A provider round reads one more storage slot (its
+///      record) and one more code account (its key); an old version of a reused slot also walks back
+///      one history entry per later key, measured in `testGas_olderVersionInAReusedSlot`.
 contract VerifierProviderGasTest is VerifierTestBase {
     using LibSecp256k1 for LibSecp256k1.Point;
 
@@ -181,6 +183,48 @@ contract VerifierProviderGasTest is VerifierTestBase {
             vm.pauseGasMetering();
             _log(string.concat("verifyProvenance via a consumer,", tag, " (cold)"), cold, provenanceCall);
             _log(string.concat("verifyProvenance via a consumer,", tag, " (warm)"), warm, provenanceCall);
+            vm.resumeGasMetering();
+        }
+    }
+
+    /// @dev Slot 1 held by three keys in turn: a provider round at each key's own version. The
+    ///      latest key is the slot's head; each older one is one more history entry back.
+    function testGas_olderVersionInAReusedSlot() public {
+        vm.pauseGasMetering();
+        Verifier target = new Verifier(address(this));
+        _addNodes(target, NODES);
+        uint256[3] memory heldAt;
+        for (uint256 k; k < 3; ++k) {
+            if (k != 0) target.removeProvider(1);
+            _appendProviderWithSecret(target, 1, uint32(100 + k), _providerSecret(600 + k));
+            heldAt[k] = target.getRegistryVersion();
+        }
+        uint256 bitmap = 0x0f | (uint256(1) << (NODE_SLOTS + 1));
+        vm.resumeGasMetering();
+
+        for (uint256 k; k < 3; ++k) {
+            vm.pauseGasMetering();
+            secrets[NODE_SLOTS + 1] = _providerSecret(600 + k);
+            pubkeys[NODE_SLOTS + 1] = LibSecp256k1.mulAffine(LibSecp256k1.G(), secrets[NODE_SLOTS + 1]);
+            IVerifier.AttestationPayload memory payload = IVerifier.AttestationPayload({
+                value: bytes32(k + 1),
+                sourceId: SOURCE,
+                registryVersion: uint32(heldAt[k]),
+                signaturesRequired: uint8(THRESHOLD),
+                timestamp: _ms(block.timestamp)
+            });
+            bytes memory data = abi.encodeCall(
+                IVerifier.verify, (MolphaSigLib.buildAttestationWithBitmap(secrets, pubkeys, payload, bitmap), 0)
+            );
+            vm.resumeGasMetering();
+            (uint256 cold, bytes memory ret) = _gasOf(address(target), data, true);
+            _assertOk(ret);
+            vm.pauseGasMetering();
+            _log(
+                string.concat("verify 4 nodes + provider, ", vm.toString(2 - k), " history entries back (cold)"),
+                cold,
+                data
+            );
             vm.resumeGasMetering();
         }
     }

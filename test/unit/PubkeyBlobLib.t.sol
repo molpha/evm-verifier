@@ -31,21 +31,6 @@ contract PubkeyBlobHarness {
         return bytes(encoded).firstFreeSlot();
     }
 
-    function firstFreeSlotBelow(bytes calldata encoded, uint256 limit) external pure returns (uint256) {
-        return bytes(encoded).firstFreeSlotBelow(limit);
-    }
-
-    /// @dev Allocates after the copy, so a write past the grown blob would show up in `canary`.
-    function grownThenAllocate(bytes calldata encoded, uint256 newLength)
-        external
-        pure
-        returns (bytes memory result, bytes memory canary)
-    {
-        bytes memory source = encoded;
-        result = source.grown(newLength);
-        canary = abi.encode(uint256(0xC0FFEE));
-    }
-
     function set(bytes calldata encoded, uint256 index, LibSecp256k1.Point calldata pubkey)
         external
         pure
@@ -153,35 +138,6 @@ contract PubkeyBlobLibTest is Test {
         // A point with only one zero coordinate is not a hole.
         points[0] = _point(0, 11);
         assertEq(harness.firstFreeSlot(_encode(points)), 4);
-    }
-
-    function test_firstFreeSlotBelow_staysInsideTheLimit() public view {
-        LibSecp256k1.Point[] memory points = new LibSecp256k1.Point[](5);
-        for (uint256 i; i < 5; ++i) {
-            points[i] = _point(10 + i, 20 + i);
-        }
-        assertEq(harness.firstFreeSlotBelow(_encode(points), 3), 3, "first 3 live: the limit");
-        assertEq(harness.firstFreeSlotBelow(_encode(points), 10), 5, "short table: append position");
-        assertEq(harness.firstFreeSlotBelow(_encode(_withHole(points, 4)), 3), 3, "a hole past the limit is not found");
-        assertEq(harness.firstFreeSlotBelow(_encode(_withHole(points, 1)), 3), 1, "a hole below the limit is found");
-        assertEq(harness.firstFreeSlotBelow(_encode(new LibSecp256k1.Point[](0)), 64), 0, "empty blob");
-    }
-
-    function test_grown_padsWithHolesAndKeepsThePoints() public view {
-        LibSecp256k1.Point[] memory points = new LibSecp256k1.Point[](2);
-        points[0] = _point(10, 11);
-        points[1] = _point(20, 21);
-
-        (bytes memory result, bytes memory canary) = harness.grownThenAllocate(_encode(points), 6);
-
-        LibSecp256k1.Point[] memory expected = new LibSecp256k1.Point[](6);
-        expected[0] = points[0];
-        expected[1] = points[1];
-        assertEq(result, _encode(expected), "zero-padded copy, decodable as Point[6]");
-        assertEq(canary, abi.encode(uint256(0xC0FFEE)), "nothing written past the new blob");
-
-        (result,) = harness.grownThenAllocate(_encode(points), 2);
-        assertEq(result, _encode(points), "same length: an identical copy");
     }
 
     function test_setPubkey_fillsAHoleWithoutDisturbingNeighbours() public view {

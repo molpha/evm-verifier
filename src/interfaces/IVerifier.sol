@@ -94,15 +94,15 @@ interface IVerifier {
     /// @param key The Ethereum address of the provider key
     /// @param id The stable provider id
     /// @param slot The provider slot; the key signs at bit `64 + slot`
-    /// @param rawKeysPointer The storage pointer to the updated raw keys array
-    event LogProviderAdded(address indexed key, uint32 indexed id, uint256 slot, address rawKeysPointer);
+    /// @param keyPointer The SSTORE2 pointer to the provider's key (`x ‖ y`, 64 bytes)
+    event LogProviderAdded(address indexed key, uint32 indexed id, uint256 slot, address keyPointer);
 
     /// @notice Emitted when a provider signer is removed
     /// @param key The Ethereum address of the removed provider key
     /// @param id The provider id the key held
-    /// @param slot The provider slot, now a hole (or trimmed if it was last)
-    /// @param rawKeysPointer The storage pointer to the updated raw keys array
-    event LogProviderRemoved(address indexed key, uint32 indexed id, uint256 slot, address rawKeysPointer);
+    /// @param slot The provider slot, now empty from the new version on
+    /// @param keyPointer The SSTORE2 pointer to the removed key, which older versions still read
+    event LogProviderRemoved(address indexed key, uint32 indexed id, uint256 slot, address keyPointer);
 
     /// @notice Emitted after every registry mutation from the common transition tail
     /// @dev `op`: 1 node added, 2 node removed, 3 provider added, 4 provider removed.
@@ -110,14 +110,17 @@ interface IVerifier {
 
     /// @notice Add a new node to the verifier
     /// @dev Nodes take the lowest hole in slots 0..63, else the slot after the last node. When all
-    ///      64 node slots are live this reverts `MaxNodesReached`, whatever the provider slots hold.
+    ///      64 node slots are live this reverts `MaxNodesReached`. Provider keys live apart, so they
+    ///      neither block a node slot nor add to the blob a node change rewrites.
     /// @param compressedPubKey Compressed public key of the node
     /// @param pop Schnorr proof-of-possession by the same key over the registration domain message
     function addNode(bytes memory compressedPubKey, SchnorrProof calldata pop) external;
 
     /// @notice Add a provider signer at bit `64 + slot`
-    /// @dev Owner only. Publishes a new registry version. The key may not be, or ever have been, a
-    ///      node or a provider, and `id` may not have been used before. The proof of possession is
+    /// @dev Owner only. Publishes a new registry version that keeps the node blob; the key signs
+    ///      for that version and every later one until it is removed. The slot must be empty. The
+    ///      key may not be, or ever have been, a node or a provider, and `id` may not have been used
+    ///      before. The proof of possession is
     ///      the node construction over the provider domain:
     ///      `keccak256(keccak256("MOLPHA_PROVIDER_POP_V1") ‖ address(this) ‖ compressedPubKey)`.
     /// @param slot Provider slot `1..191`; slot 0 is reserved for the Molpha signer
@@ -128,9 +131,9 @@ interface IVerifier {
     function addProvider(uint256 slot, bytes memory compressedPubKey, SchnorrProof calldata pop, uint32 id) external;
 
     /// @notice Remove the provider signer in `slot`
-    /// @dev Owner only. Publishes a new registry version. The slot becomes a hole and trailing holes
-    ///      are trimmed; the key and the id stay retired, so `providerIdOfKey` still answers for
-    ///      older versions.
+    /// @dev Owner only. Publishes a new registry version that keeps the node blob; from it on the
+    ///      slot is empty and may take a new key and id. Older versions still resolve the slot to
+    ///      the removed key, and `providerIdOfKey` still answers for it.
     /// @param slot Provider slot `1..191`
     function removeProvider(uint256 slot) external;
 
@@ -167,9 +170,9 @@ interface IVerifier {
     /// @return registryPointer The registry pointer for the specific registry version
     function getRegistryPointer(uint256 registryVersion) external view returns (address registryPointer);
 
-    /// @notice Get the number of key slots in the current registry version
-    /// @dev Holes count, and so do the provider slots: with a provider in slot `p` the table runs
-    ///      through bit `64 + p`. This can exceed the number of live nodes.
+    /// @notice Get the number of node key slots in the current registry version
+    /// @dev Holes count, so this can exceed the number of live nodes. Provider slots are not part of
+    ///      the node table and never count.
     /// @return totalNodes The slot count
     function getTotalNodes() external view returns (uint256 totalNodes);
 
@@ -191,7 +194,7 @@ interface IVerifier {
     function providerIdOfKey(address key) external view returns (bool known, uint32 id);
 
     /// @notice The provider id of the key that held provider slot `slot` in `registryVersion`
-    /// @dev Reads the version's own key table, so a reused slot names the holder of that version.
+    /// @dev Reads the slot's record for that version, so a reused slot names the holder of that version.
     ///      Reverts `InvalidRegistryVersion` for an unknown version and `InvalidProviderSlot` for a
     ///      slot past 191. An empty slot (slot 0 included while it is unassigned) is `known == false`.
     /// @return known False when the slot held no key in that version

@@ -13,10 +13,11 @@ import {PubkeyBlobLib} from "../../src/libs/PubkeyBlobLib.sol";
 import {MolphaSigLib} from "../../src/test-utils/MolphaSigLib.sol";
 import {VerifierTestBase} from "../shared/VerifierTestBase.sol";
 
-/// @notice Provider signers in the registry table (bits 64..255) and what they change in `verify`.
-/// @dev Provider slot `p` is blob index `64 + p`. A provider bit counts toward the threshold like a
-///      node bit, at most one provider bit may be set, and the aggregate key is the plain sum of
-///      every set bit, providers included (Provider Signer Spec, Update 1).
+/// @notice Provider signers (bits 64..255) and what they change in `verify`.
+/// @dev Provider slot `p` signs at bit `64 + p`. Its keys live in versioned records apart from the
+///      node blob. A provider bit counts toward the threshold like a node bit, at most one provider
+///      bit may be set, and the aggregate key is the plain sum of every set bit, providers included
+///      (Provider Signer Spec, Update 1).
 contract VerifierProviderTest is VerifierTestBase {
     using LibSecp256k1 for LibSecp256k1.Point;
     using PubkeyBlobLib for bytes;
@@ -30,7 +31,7 @@ contract VerifierProviderTest is VerifierTestBase {
     // addProvider
     // ---------------------------------------------------------------------
 
-    function test_addProvider_writesTheKeyAtBit64PlusSlotAndPublishesAVersion() public {
+    function test_addProvider_storesTheKeyApartAndPublishesAVersion() public {
         _addNodes(verifier, 5);
         bytes32 previousRoot = verifier.getRegistryRoot();
         uint256 previousVersion = verifier.getRegistryVersion();
@@ -41,46 +42,33 @@ contract VerifierProviderTest is VerifierTestBase {
         Vm.Log[] memory logs = vm.getRecordedLogs();
 
         assertEq(verifier.getRegistryVersion(), previousVersion + 1);
-        assertEq(verifier.getTotalNodes(), NODE_SLOTS + 2 + 1, "slots through the provider");
-        assertTrue(verifier.getRegistryPointer() != previousPointer);
         assertFalse(verifier.isLatestVersion(previousVersion));
         assertTrue(verifier.isLatestVersion(previousVersion + 1));
 
-        // The nodes keep their slots, the gap is holes, and the provider is at 64 + 2.
-        bytes memory blob = SSTORE2.read(verifier.getRegistryPointer());
-        assertEq(blob.getNodesLength(), 67);
-        LibSecp256k1.Point[] memory expectedPoints = new LibSecp256k1.Point[](67);
-        for (uint256 i; i < 67; ++i) {
-            LibSecp256k1.Point memory stored = blob.getNode(i);
-            if (i < 5) {
-                assertEq(stored.x, pubkeys[i].x, "node x");
-                assertEq(stored.y, pubkeys[i].y, "node y");
-            } else if (i == 66) {
-                assertEq(stored.x, pubkeys[66].x, "provider x");
-                assertEq(stored.y, pubkeys[66].y, "provider y");
-            } else {
-                assertEq(stored.x | stored.y, 0, "hole");
-            }
-            expectedPoints[i] = stored;
-        }
+        // The new version reuses the node blob: same pointer, same slot count.
+        assertEq(verifier.getRegistryPointer(), previousPointer, "the node blob is not rewritten");
+        assertEq(verifier.getTotalNodes(), 5, "a provider is not a node slot");
 
-        // The root chain commits the new table over the same transition domain as a node change.
+        // The root chains the change itself.
         assertEq(
             verifier.getRegistryRoot(),
-            _expectedRegistryRoot(
-                previousRoot, previousVersion + 1, _keysCommitmentOf(expectedPoints), 67, block.timestamp
-            )
+            _expectedProviderRoot(previousRoot, previousVersion + 1, 3, 2, uint32(ID), pubkeys[66], block.timestamp)
         );
 
-        // Membership: a provider key is not a node, and the id resolves.
+        // Membership: a provider key is not a node, and the id resolves at the new version only.
         assertEq(verifier.providerStatus(key), ACTIVE);
         assertEq(verifier.nodeStatus(key), NEVER);
         assertFalse(verifier.isNode(key));
         (bool known, uint32 id) = verifier.providerIdOfKey(key);
         assertTrue(known);
         assertEq(id, ID);
+        (known, id) = verifier.providerIdAt(previousVersion + 1, 2);
+        assertTrue(known);
+        assertEq(id, ID);
+        (known,) = verifier.providerIdAt(previousVersion, 2);
+        assertFalse(known, "not in the version before it was added");
 
-        // Events: RegistryAdvanced with op 3, then LogProviderAdded.
+        // Events: RegistryAdvanced with op 3, then LogProviderAdded with the key's own pointer.
         assertEq(logs.length, 2);
         assertEq(logs[0].topics[0], IVerifier.RegistryAdvanced.selector);
         (, uint8 op) = abi.decode(logs[0].data, (bytes32, uint8));
@@ -90,7 +78,7 @@ contract VerifierProviderTest is VerifierTestBase {
         assertEq(uint256(logs[1].topics[2]), ID);
         (uint256 slot, address pointer) = abi.decode(logs[1].data, (uint256, address));
         assertEq(slot, 2);
-        assertEq(pointer, verifier.getRegistryPointer());
+        assertEq(SSTORE2.read(pointer), abi.encodePacked(pubkeys[66].x, pubkeys[66].y), "x || y");
     }
 
     function test_addProvider_unknownKeyIsNotKnown() public view {
@@ -100,26 +88,33 @@ contract VerifierProviderTest is VerifierTestBase {
         assertEq(verifier.providerStatus(address(0xBEEF)), NEVER);
     }
 
-    function test_addProvider_fillsAHoleInsideTheTableWithoutGrowingIt() public {
+    function test_addProvider_slotsAreIndependentOfEachOther() public {
         _addNodes(verifier, 3);
         _appendProvider(verifier, 5, 5);
-        assertEq(verifier.getTotalNodes(), 70);
-
         _appendProvider(verifier, 2, 2);
-        assertEq(verifier.getTotalNodes(), 70, "slot 2 was already inside the table");
+        uint256 latest = verifier.getRegistryVersion();
+        assertEq(verifier.getTotalNodes(), 3);
 
-        bytes memory blob = SSTORE2.read(verifier.getRegistryPointer());
-        assertEq(blob.getNode(66).x, pubkeys[66].x);
-        assertEq(blob.getNode(69).x, pubkeys[69].x);
-        assertEq(blob.getNode(67).x | blob.getNode(68).x, 0);
+        (bool known, uint32 id) = verifier.providerIdAt(latest, 5);
+        assertTrue(known);
+        assertEq(id, 5);
+        (known, id) = verifier.providerIdAt(latest, 2);
+        assertTrue(known);
+        assertEq(id, 2);
+        (known,) = verifier.providerIdAt(latest, 3);
+        assertFalse(known, "a slot between them is empty");
+        (known,) = verifier.providerIdAt(latest - 1, 2);
+        assertFalse(known, "slot 2 was empty when slot 5 was added");
     }
 
     function test_addProvider_acceptsTheFirstAndLastSlot() public {
         _addNodes(verifier, 2);
         _appendProvider(verifier, 1, 1);
-        assertEq(verifier.getTotalNodes(), 66);
         _appendProvider(verifier, 191, 191);
-        assertEq(verifier.getTotalNodes(), 256, "the table is exactly the 256-bit bitmap");
+        assertEq(verifier.getTotalNodes(), 2);
+        (bool known, uint32 id) = verifier.providerIdAt(verifier.getRegistryVersion(), 191);
+        assertTrue(known);
+        assertEq(id, 191);
     }
 
     function test_addProvider_revertsForSlotZeroAndPastTheBitmap() public {
@@ -266,34 +261,41 @@ contract VerifierProviderTest is VerifierTestBase {
     // removeProvider
     // ---------------------------------------------------------------------
 
-    function test_removeProvider_leavesAHoleAndKeepsTheIdResolvable() public {
+    function test_removeProvider_emptiesTheSlotFromTheNewVersionOn() public {
         _addNodes(verifier, 3);
         address first = _appendProvider(verifier, 1, 11);
         address second = _appendProvider(verifier, 4, 44);
-        assertEq(verifier.getTotalNodes(), 69);
         uint256 versionBefore = verifier.getRegistryVersion();
         address pointerBefore = verifier.getRegistryPointer();
+        bytes32 rootBefore = verifier.getRegistryRoot();
 
         vm.recordLogs();
         verifier.removeProvider(1);
         Vm.Log[] memory logs = vm.getRecordedLogs();
 
-        assertEq(verifier.getRegistryVersion(), versionBefore + 1);
-        assertEq(verifier.getTotalNodes(), 69, "the provider in slot 4 keeps the table this wide");
+        uint256 latest = verifier.getRegistryVersion();
+        assertEq(latest, versionBefore + 1);
+        assertEq(verifier.getTotalNodes(), 3);
+        assertEq(verifier.getRegistryPointer(), pointerBefore, "the node blob is not rewritten");
+        assertEq(
+            verifier.getRegistryRoot(),
+            _expectedProviderRoot(rootBefore, latest, 4, 1, 11, pubkeys[65], block.timestamp)
+        );
 
-        bytes memory blob = SSTORE2.read(verifier.getRegistryPointer());
-        assertEq(blob.getNode(65).x | blob.getNode(65).y, 0, "slot 1 is a hole");
-        assertEq(blob.getNode(68).x, pubkeys[68].x, "slot 4 did not move");
-        assertEq(blob.getNode(0).x, pubkeys[0].x, "nodes did not move");
+        (bool known, uint32 id) = verifier.providerIdAt(latest, 1);
+        assertFalse(known, "slot 1 is empty from the removal on");
+        (known, id) = verifier.providerIdAt(versionBefore, 1);
+        assertTrue(known, "the version before still has the key");
+        assertEq(id, 11);
+        (known, id) = verifier.providerIdAt(latest, 4);
+        assertTrue(known, "slot 4 is untouched");
+        assertEq(id, 44);
 
         assertEq(verifier.providerStatus(first), RETIRED);
         assertEq(verifier.providerStatus(second), ACTIVE);
-        (bool known, uint32 id) = verifier.providerIdOfKey(first);
-        assertTrue(known, "an older version still has this key in its table");
+        (known, id) = verifier.providerIdOfKey(first);
+        assertTrue(known, "an older version still holds this key");
         assertEq(id, 11);
-
-        // The superseded version is untouched.
-        assertEq(SSTORE2.read(pointerBefore).getNode(65).x, pubkeys[65].x);
 
         assertEq(logs.length, 2);
         (, uint8 op) = abi.decode(logs[0].data, (bytes32, uint8));
@@ -301,26 +303,9 @@ contract VerifierProviderTest is VerifierTestBase {
         assertEq(logs[1].topics[0], IVerifier.LogProviderRemoved.selector);
         assertEq(address(uint160(uint256(logs[1].topics[1]))), first);
         assertEq(uint256(logs[1].topics[2]), 11);
-        (uint256 slot,) = abi.decode(logs[1].data, (uint256, address));
+        (uint256 slot, address keyPointer) = abi.decode(logs[1].data, (uint256, address));
         assertEq(slot, 1);
-    }
-
-    function test_removeProvider_trimsTrailingHolesBackToTheLastNode() public {
-        _addNodes(verifier, 5);
-        _appendProvider(verifier, 7, 7);
-        assertEq(verifier.getTotalNodes(), 72);
-
-        verifier.removeProvider(7);
-        assertEq(verifier.getTotalNodes(), 5, "no provider left: the table ends on the last node");
-    }
-
-    function test_removeProvider_trimStopsAtTheNextProvider() public {
-        _addNodes(verifier, 5);
-        _appendProvider(verifier, 2, 2);
-        _appendProvider(verifier, 7, 7);
-
-        verifier.removeProvider(7);
-        assertEq(verifier.getTotalNodes(), 67, "back to the provider in slot 2");
+        assertEq(SSTORE2.read(keyPointer), abi.encodePacked(pubkeys[65].x, pubkeys[65].y), "the removed key");
     }
 
     function test_removeProvider_revertsForAnEmptySlot() public {
@@ -328,10 +313,10 @@ contract VerifierProviderTest is VerifierTestBase {
         _appendProvider(verifier, 3, 3);
 
         vm.expectRevert(IVerifier.ProviderNotFound.selector);
-        verifier.removeProvider(2); // a hole inside the table
+        verifier.removeProvider(2); // below a held slot
 
         vm.expectRevert(IVerifier.ProviderNotFound.selector);
-        verifier.removeProvider(9); // past the last slot
+        verifier.removeProvider(9); // above it
 
         verifier.removeProvider(3);
         vm.expectRevert(IVerifier.ProviderNotFound.selector);
@@ -376,12 +361,12 @@ contract VerifierProviderTest is VerifierTestBase {
         assertTrue(known);
         assertEq(id, 7);
         (known,) = verifier.providerIdAt(empty, 1);
-        assertFalse(known, "a hole");
+        assertFalse(known, "removed");
         (known, id) = verifier.providerIdAt(withEleven, 1);
         assertTrue(known);
         assertEq(id, 11);
 
-        // Slot 0 (reserved), a slot past the table, and the last slot are all empty here.
+        // Slot 0 (reserved), a slot never held, and the last slot are all empty here.
         (known,) = verifier.providerIdAt(withEleven, 0);
         assertFalse(known);
         (known,) = verifier.providerIdAt(withEleven, 2);
@@ -523,6 +508,61 @@ contract VerifierProviderTest is VerifierTestBase {
         _assertFails(
             MolphaSigLib.buildAttestationWithBitmap(secrets, pubkeys, late, bitmap), VerifyCodes.R_VERSION_EXPIRED
         );
+    }
+
+    /// @dev A slot held by three keys in turn: each version resolves the bit to the key that held
+    ///      the slot then (the head for the latest key, the history walk for the older two), and a
+    ///      version between two keys resolves it to none.
+    function test_verify_eachVersionUsesTheKeyTheSlotHeldThen() public {
+        _addNodes(verifier, 3);
+        uint256 bitmap = 0x7 | (uint256(1) << 65);
+        uint256[3] memory keySecrets = [_providerSecret(1), _providerSecret(501), _providerSecret(502)];
+        uint256[3] memory heldAt;
+        uint256[3] memory emptyAt;
+        for (uint256 k; k < 3; ++k) {
+            _appendProviderWithSecret(verifier, 1, uint32(100 + k), keySecrets[k]);
+            heldAt[k] = verifier.getRegistryVersion();
+            verifier.removeProvider(1);
+            emptyAt[k] = verifier.getRegistryVersion();
+        }
+
+        // One block: every version is inside the grace window, so only the key decides.
+        for (uint256 k; k < 3; ++k) {
+            (bool known, uint32 id) = verifier.providerIdAt(heldAt[k], 1);
+            assertTrue(known);
+            assertEq(id, 100 + k);
+            (known,) = verifier.providerIdAt(emptyAt[k], 1);
+            assertFalse(known);
+
+            for (uint256 j; j < 3; ++j) {
+                IVerifier.Attestation memory att = _signedAtVersion(heldAt[k], bitmap, keySecrets[j]);
+                if (j == k) {
+                    _assertOk(att);
+                } else {
+                    _assertFails(att, VerifyCodes.R_BAD_SIGNATURE);
+                }
+            }
+            _assertFails(_signedAtVersion(emptyAt[k], bitmap, keySecrets[k]), VerifyCodes.R_BAD_QUORUM);
+        }
+        // Before the first key.
+        _assertFails(_signedAtVersion(heldAt[0] - 1, bitmap, keySecrets[0]), VerifyCodes.R_BAD_QUORUM);
+    }
+
+    /// @dev A node change after a provider change keeps the provider: its record covers the
+    ///      node's version, and the node blob carries no provider key.
+    function test_verify_providerCarriesOverANodeChange() public {
+        _addNodes(verifier, 5);
+        _appendProvider(verifier, 3, 3);
+        // The node in slot 0 leaves and a new key takes its hole, both after the provider change.
+        _removeNode(verifier, 0);
+        uint256 newSecret = _secret(9);
+        bytes memory compressed = LibSecp256k1.compress(LibSecp256k1.mulAffine(LibSecp256k1.G(), newSecret));
+        verifier.addNode(compressed, _proofOfPossession(address(verifier), compressed, newSecret));
+        secrets[0] = newSecret;
+        pubkeys[0] = LibSecp256k1.mulAffine(LibSecp256k1.G(), newSecret);
+
+        uint256 bitmap = 0x1f | (uint256(1) << 67);
+        _assertOk(_signedWithBitmap(verifier, 6, bitmap, SOURCE, VALUE, _ms(block.timestamp)));
     }
 
     /// @dev The provider's key is summed into the coalition key like any other set bit.
@@ -679,6 +719,23 @@ contract VerifierProviderTest is VerifierTestBase {
                 signature: bytes32(uint256(1)), commitment: address(1), signersBitmap: bitmap
             })
         });
+    }
+
+    /// @dev Signs with the node keys and `providerSecret` at bit 65, against `version`.
+    function _signedAtVersion(uint256 version, uint256 bitmap, uint256 providerSecret)
+        internal
+        returns (IVerifier.Attestation memory)
+    {
+        secrets[65] = providerSecret;
+        pubkeys[65] = LibSecp256k1.mulAffine(LibSecp256k1.G(), providerSecret);
+        IVerifier.AttestationPayload memory payload = IVerifier.AttestationPayload({
+            value: VALUE,
+            sourceId: SOURCE,
+            registryVersion: uint32(version),
+            signaturesRequired: uint8(_popCount(bitmap)),
+            timestamp: _ms(block.timestamp)
+        });
+        return MolphaSigLib.buildAttestationWithBitmap(secrets, pubkeys, payload, bitmap);
     }
 
     function _assertOk(IVerifier.Attestation memory att) internal view {
