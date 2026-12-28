@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Molpha/molpha-evm-verifier/actions/workflows/ci.yml/badge.svg)](https://github.com/Molpha/molpha-evm-verifier/actions/workflows/ci.yml)
 
-EVM contracts for Molpha's oracle-node registry and aggregate Schnorr signature verification on secp256k1.
+The EVM contract that verifies Molpha attestations: aggregate Schnorr signatures on secp256k1, checked against a mirror of Molpha's registry on Solana.
 
 This repository contains the on-chain verification layer only. It does not aggregate signatures, publish feed values, store consumed updates, or decide whether a feed is authorized for a consuming application. Integrators call `Verifier.verify(...)` with an optional `maxAge` for on-chain freshness, and apply their own application-level checks around the returned result.
 
@@ -15,59 +15,56 @@ This repository contains the on-chain verification layer only. It does not aggre
 - [Public API](#public-api)
 - [Development](#development)
 - [Deployment](#deployment)
-- [Node registration](#node-registration)
+- [Keeping a mirror up to date](#keeping-a-mirror-up-to-date)
 - [Integration checklist](#integration-checklist)
 - [Security](#security)
 - [License](#license)
 
 ## Overview
 
-`Verifier` combines a versioned oracle-node registry with aggregate Schnorr verification over any quorum of registered nodes:
+`Verifier` answers one question: "Did enough Molpha nodes sign this exact value under the stated registry version?" Everything after that is up to the caller.
 
-- One 256-bit signer bitmap: up to 64 oracle nodes (bits 0..63) and up to 191 provider signers (bit `64 + p` is provider slot `p`, slots 1..191; slot 0 is reserved for the Molpha signer).
-- A provider signer is a data provider's own key co-signing the same aggregate. Its bit counts toward `signaturesRequired` like a node bit, so a provider round is `signaturesRequired - 1` nodes plus the provider, and an attestation may carry at most one provider bit. `MolphaLib.verifyProvenance` / `requireProvenance` check that the bit belongs to the provider a consumer expects, by its stable id.
-- Node registration requires a Schnorr proof-of-possession over the node's compressed secp256k1 public key; provider registration (`addProvider(slot, key, pop, id)`) uses the same proof over its own domain, `MOLPHA_PROVIDER_POP_V1`.
-- Every node change creates an immutable SSTORE2-backed snapshot of the node keys. Provider keys are kept apart, one record per provider slot naming the versions its key signs for, so a provider change does not copy the node keys and a node change does not copy the provider keys.
-- Historical registry versions remain verifiable after later node additions or removals.
-- A node keeps its key slot (its signer bit) for as long as it is registered: removing a node leaves a hole instead of moving another node into it.
-- Committee selection is not part of verification. Gateways and nodes pick which nodes run a round (load balancing); any `signaturesRequired` registered nodes may sign.
-- Aggregate Schnorr signatures are verified against the plain-sum public key of the submitted signer coalition.
-
-The contract is intentionally narrow. It answers one question: "Did enough registered Molpha nodes sign this exact data update under the stated registry version?" Everything after that is up to the caller.
+- **Signers.** Up to 64 nodes, one bit each in `nodeBitmap`, and at most one data provider, named by `providerKeyId`. The provider counts toward `signaturesRequired` as one signer, like a node; at least one node must sign. The signature is checked against the plain sum of the signers' keys.
+- **Any quorum.** Gateways and nodes pick which nodes run a round to spread load. The verifier does not check that choice: any `signaturesRequired` live nodes may sign, as long as `signaturesRequired` is not below the version's minimum.
+- **A mirror, not a registry.** Solana holds the only registry. This contract keeps a copy that anybody can advance by sending the changes with an attestation of Solana's newest root. It has no owner, no admin function and no upgrade path.
+- **History stays.** A round that verified once verifies forever. A registry version stops taking new rounds 600 seconds after its successor was published.
+- **Providers.** `verify` counts any provider's key on any source, since it cannot see which provider a source names. `MolphaLib.verifyProvenance` / `requireProvenance` check that the expected provider signed, by its stable id.
 
 ## Architecture
 
-### Registry snapshots
+### Node versions
 
-The registry stores public keys as ABI-encoded `LibSecp256k1.Point[]` blobs written with Solady's `SSTORE2`.
+Solana gives every node change a new registry version. For each version it holds, the mirror stores:
 
-- Registry version `0` is created in the constructor and contains no active nodes.
-- Node keys use zero-based key slots: slot `i` maps to signer bitmap bit `i`. A removed node leaves a hole (the zero point `(0, 0)`, which is no key); trailing holes are trimmed, so the last slot is always a live node.
-- Each published version carries an `activatesAt` timestamp and a chained `registryRoot`.
-- Retired versions remain verifiable for `PREVIOUS_GRACE` (60 seconds) after the successor version activates.
-- `addNode` puts the key in the lowest hole, or appends it when there is none, writes a new blob, publishes a new registry version, and chains a new `registryRoot`. `LogNodeAdded` reports the slot.
-- `removeNode` zeroes the key's slot, trims trailing holes, writes a new blob, publishes a new registry version, and chains a new `registryRoot`.
-- No node moves when another is removed. A slot is only reused by a node added later, and a version is immutable, so a bit means the same node for as long as a version verifies.
-- The slot count (`getTotalNodes()`) includes holes and covers nodes only; the 64-slot cap is on slots, so a full table accepts a node only if it has a hole.
+- a packed entry: publish time, minimum signatures, slot and live-node counts, whether it is the newest, and a pointer to the node table;
+- the version's root, equal to Solana's.
 
-### Provider records
+The node table is an SSTORE2 blob of 64-byte keys, up to the last live slot. Slot `i` signs at bit `i`. A removed node leaves a hole, no other node moves, and a later node may take the hole. A version that changes no key points at the table before it.
 
-Provider keys are not in the node blob. Each provider slot `p` (bit `64 + p`) has a record:
+A version accepts rounds dated from its publish time until `REGISTRY_GRACE_SECONDS` (600) after its successor's, both included. Times are Solana's, in seconds.
 
-- `providerHeads[p]` is one packed word: the SSTORE2 pointer to the key's `x ‖ y` (bits 0..159), the provider id (160..191), the version it was added at (`fromVersion`, 192..223) and the version it was removed at (`toVersion`, 224..255, 0 while it is live). A record covers version `v` when `fromVersion ≤ v` and (`toVersion == 0` or `v < toVersion`).
-- `providerHistory[p]` holds the slot's earlier records, oldest first. `addProvider` on a slot whose key was removed pushes the closed head there.
-- `addProvider(slot, key, pop, id)` takes an empty slot, writes the key once, and publishes a version that reuses the previous version's node blob and node count. `removeProvider(slot)` closes the head at the new version; the key and its id stay readable for the versions it covered.
-- `verify` reads the provider bit's record covering the attestation's version: the head, else the history walked back newest first. A provider bit that no record covers is `R_BAD_QUORUM`. Node bits are read from the version's blob as before.
+### Provider keys
 
-A provider transition chains the registry root over its own preimage:
-`keccak256("MOLPHA_PROVIDER_TRANSITION_V1" ‖ prevRoot ‖ u32 version ‖ u8 op ‖ u8 slot ‖ u32 id ‖ x ‖ y ‖ u40 activatesAt)`
-(`op` 1 = add, 2 = remove). Node transitions keep the registry-v2 preimage
-(`"MOLPHA_REGISTRY_TRANSITION_V2"`, prevRoot, version, blob commitment, u16 node count, u40 activatesAt). The provider
-preimage is provisional until the registry-sync spec defines the provider term.
+Provider keys are not part of a registry version. Each has a record of its own, found by key id: the provider's stable member id, the time it is active from, the time it was revoked at, and the key. An attestation is accepted when its timestamp is inside that active time. Records are never deleted. Member 0 is the Molpha signer.
 
-### Committee selection
+### Sync
 
-Verification does not look at the committee. Off-chain, the gateway and nodes still derive a committee per round (`MOLPHA_SELECTION_V1`, `docs/message-format.md`) to spread load, and the Solana program uses it for slashing and activity tracking. This contract has no slashing or activity tracking, so it carries none of that code.
+The node versions and the provider keys each form a chain of hashes on Solana, and each chain has a source whose Molpha rounds report its newest hash. The mirror pins both source ids when it is deployed.
+
+| Call | Carries | Attested value |
+| --- | --- | --- |
+| `syncNodes(attestation, preimages)` | every version after the mirror's own | the last version's root |
+| `syncProviders(attestation, entries)` | every provider log entry after the mirror's last | the log root after them |
+
+A batch is accepted when all of this holds, and changes nothing otherwise:
+
+- The attestation is from the pinned source and at most `syncMaxAge` old.
+- The Molpha signer signed, and at least `2f + 1` nodes, with `f = (n - 1) / 3` of the `n` live nodes, never fewer than 3 nor more than 18.
+- The signature is valid **with keys the mirror held before the batch**. The aggregate key is a plain sum, so a key read from the batch could be chosen to cancel the honest ones out of it.
+- The data follows from what the mirror has and leads to the attested hash.
+- `syncNodes`: the batch changes no key of a node that signed for it.
+
+The formats are [`docs/registry-sync.md`](https://github.com/molpha/molpha-verifier/blob/dev/docs/registry-sync.md) of molpha-verifier, whose Rust code is the reference. `RegistrySyncLib` and the Cairo verifier implement the same bytes and run the same vectors.
 
 ### Signature verification
 
@@ -75,75 +72,52 @@ Molpha uses Schnorr signatures over secp256k1. `LibSchnorr` verifies signatures 
 
 For aggregate verification, the verifier:
 
-1. Loads the registry snapshot requested by `attestation.payload.registryVersion`.
-2. Checks that the submitted bitmap contains at least `signaturesRequired` signers.
-3. Sums the public keys of every set bit in the submitted signer bitmap. A set bit past the last slot or on a hole reads as the zero point and is rejected with `R_BAD_QUORUM`; this is the bitmap's only bound check.
-4. Verifies the aggregate Schnorr signature against the signed message digest.
+1. Checks what the calldata alone shows: a well-formed signature and at least `signaturesRequired` signers.
+2. Loads the entry of `registryVersion` and checks its window and its minimum.
+3. Sums the keys of the provider, if one is named, and of every set bit. A bit without a live node is `R_BAD_QUORUM`.
+4. Verifies the aggregate Schnorr signature over the message digest.
 
-`verify` is non-reverting: predicate failures and invalid signatures return `(false, code)` using the shared result codes in `VerifyCodes`. See `docs/registry-v2.md` for the full registry-v2 semantics.
+`verify` never reverts, for any calldata: every failure is `(false, code)` with one of the codes in `VerifyCodes`, which are shared with the Rust and Cairo verifiers.
 
-### `verify` gas metrics
+### Gas
 
-Measured with `FOUNDRY_PROFILE=gas forge test -vv --match-contract VerifierGasTest` (Foundry 1.7.1) using the repository Foundry
-settings: Solidity `0.8.31`, Cancun EVM, IR compilation, optimizer enabled with one million runs.
+`FOUNDRY_PROFILE=gas forge test --match-path 'test/gas/*' -vv` (Foundry 1.7.1, Solidity `0.8.31`, Cancun, IR, one million optimizer runs). Every figure is a whole transaction: execution, calldata and the `21,000` base.
 
-The table below isolates the number of submitted aggregate signers. `Total` includes the
-measured execution gas, calldata gas, and the `21,000` base transaction gas.
+| `verify` | Gas |
+| --- | ---: |
+| 64 live nodes, 3 signers | 34,935 |
+| 5 signers | 36,745 |
+| 9 signers | 40,377 |
+| 18 signers | 48,534 |
+| 18 signers, one of them the provider | 50,846 |
+| 64 signers | 90,224 |
 
-| Active nodes | Signers | Execution | Calldata | Total |
-| ---: | ---: | ---: | ---: | ---: |
-| 8 | 5 | 13,478 | 2,344 | 36,822 |
-| 64 | 1 | 8,407 | 2,344 | 31,751 |
-| 64 | 5 | 14,260 | 2,344 | 37,604 |
-| 64 | 9 | 18,277 | 2,344 | 41,621 |
-| 64 | 18 | 26,830 | 2,368 | 50,198 |
-| 64 | 32 | 39,923 | 2,380 | 63,303 |
-| 64 | 64 | 69,340 | 2,428 | 92,768 |
-
-These are warm-state figures: the benchmark calls `verify` twice and reports the second call. A first-in-block
-transaction additionally pays a cold-access surcharge of roughly `2,000`–`3,100` gas — one cold `SLOAD` for the
-registry entry and one cold account access for the key blob. Calldata varies by a few dozen gas with the zero
-bytes of each random signature.
-
-Node-only rounds pay about 144 gas for the provider check. A provider round reads the slot's record and its key
-pointer on top of the node keys (`test/gas/Verifier.Provider.gas.t.sol`, 12 nodes, provider id 7, execution gas):
-
-| Round | Cold | Warm |
+| Sync | 8 nodes | 63 nodes |
 | --- | ---: | ---: |
-| 5 nodes (reference) | 14,367 | 12,382 |
-| 4 nodes + provider | 16,860 | 12,876 |
-| 4 nodes + provider, a version 1 history entry back | 23,823 | — |
-| 4 nodes + provider, a version 2 history entries back | 26,222 | — |
-| `providerIdAt` | 5,696 | 1,712 |
-| `verifyProvenance` via a consumer | 21,026 | 17,043 |
+| `syncNodes`: a new node | 258,744 | 1,037,736 |
+| `syncNodes`: a new minimum | 99,573 | 169,449 |
+| `syncProviders`: a new key | 122,641 | 172,497 |
+| `syncProviders`: a revocation | 57,432 | 107,288 |
 
-A round at the version of an older key in a reused slot walks the slot's history back, one cold slot read and
-one cold key read per entry. Registry changes no longer depend on the provider's slot:
-
-| Operation | No provider | Provider slot 1 | Provider slot 191 |
-| --- | ---: | ---: | ---: |
-| `addProvider` | — | 185,852 | 185,931 |
-| `removeProvider` | — | 74,685 | 74,685 |
-| `addNode` (12th node) | 296,247 | 296,247 | 296,247 |
-| `removeNode` (slot 4) | 268,848 | 268,848 | 268,848 |
+A node change stores a new table, which is most of its cost.
 
 ## Contracts
 
 | Path | Purpose |
 | --- | --- |
-| `src/Verifier.sol` | Node registry, registry snapshots, and aggregate signature verification |
-| `src/interfaces/IVerifier.sol` | Public structs, events, errors, and verifier API |
-| `src/libs/LibSchnorr.sol` | secp256k1 Schnorr verification using `ecrecover` |
-| `src/libs/LibSecp256k1.sol` | secp256k1 point arithmetic, compression, decompression, and key utilities |
-| `src/libs/NodeGroupBitmapLib.sol` | Deterministic unbiased signer-group bitmap derivation |
-| `src/libs/PubkeyBlobLib.sol` | Helpers for SSTORE2-encoded public-key registry blobs |
-| `src/libs/VerifierLib.sol` | Packed registry entries and aggregate key math |
+| `src/Verifier.sol` | Attestation verification and the registry mirror |
+| `src/interfaces/IVerifier.sol` | Attestation structs, `verify` and the views |
+| `src/interfaces/IRegistryMirror.sol` | The syncs: their structs, events and errors |
+| `src/libs/RegistrySyncLib.sol` | Registry-sync hashes and formats, and the node table |
+| `src/libs/ProviderRecordLib.sol` | Packed provider key records |
+| `src/libs/VerifierLib.sol` | The signed message, packed registry entries and the aggregate key |
 | `src/libs/VerifyCodes.sol` | Shared `verify` result codes |
-| `src/libs/KeysCommitmentLib.sol` | Canonical ordered-coordinate commitment used in registry roots |
-| `script/Deploy.s.sol` | Deterministic CREATE2 deployment script |
-| `script/AddNode.s.sol` | Single-node and batch node-registration script |
-| `script/libs/DeployConstants.sol` | Shared deployment salt and protocol admin |
-| `script/libs/PopSignLib.sol` | Admin-script helper for registration proof-of-possession signatures |
+| `src/libs/LibSchnorr.sol` | secp256k1 Schnorr verification using `ecrecover` |
+| `src/libs/LibSecp256k1.sol` | secp256k1 point arithmetic |
+| `src/consumer/` | `MolphaLib`, the consumer SDK, and `MolphaAddresses` |
+| `src/test-utils/` | `MockVerifier` and `MolphaTestSigner` for consumers' tests |
+| `script/Deploy.s.sol` | CREATE2 deployment from a mirror state file |
+| `scripts/mirror-state.mjs` | Reads the registry on Solana and writes that file |
 
 ## Verification model
 
@@ -161,7 +135,8 @@ struct AttestationPayload {
 struct SchnorrSignature {
     bytes32 signature;
     address commitment;
-    uint256 signersBitmap;
+    uint64 nodeBitmap;    // bit i = node slot i
+    uint32 providerKeyId; // 0 = no provider
 }
 ```
 
@@ -169,47 +144,29 @@ The signed message is:
 
 ```text
 keccak256(
-  keccak256("MOLPHA_MESSAGE_V1") ||
+  keccak256("MOLPHA_MESSAGE_V2") ||
   value ||
   sourceId ||
   registryVersion ||
   signaturesRequired ||
   timestamp ||
-  signersBitmap
+  nodeBitmap ||
+  providerKeyId
 )
 ```
 
-Node proof-of-possession uses:
-
-```solidity
-struct SchnorrProof {
-    bytes32 signature;
-    address commitment;
-}
-```
-
-The proof signs:
-
-```text
-keccak256(
-  keccak256("MOLPHA_VERIFIER_V1") ||
-  verifierAddress ||
-  compressedPubKey
-)
-```
-
-All concatenations above use Solidity `abi.encodePacked` with the field types shown in `IVerifier`.
+The preimage is `abi.encodePacked` with the field types above, 121 bytes. See [`docs/message-format.md`](docs/message-format.md).
 
 ## Public API
 
-### Admin functions
+### Sync functions
 
 | Function | Description |
 | --- | --- |
-| `addNode(bytes compressedPubKey, SchnorrProof pop)` | Registers a node after validating its compressed public key and proof-of-possession |
-| `removeNode(address node, uint256 index)` | Removes the node in slot `index` after checking the `(node, index)` witness, leaves the slot a hole, and writes a new registry snapshot |
+| `syncNodes(Attestation attestation, bytes[] preimages)` | Moves the node registry forward to the attested version |
+| `syncProviders(Attestation attestation, bytes[] entries)` | Appends to the provider keys up to the attested log root |
 
-Admin functions revert unless `msg.sender == owner()`.
+Anybody may call them. See [Sync](#sync).
 
 ### Verification function
 
@@ -223,19 +180,19 @@ Admin functions revert unless `msg.sender == owner()`.
 
 | Function | Description |
 | --- | --- |
-| `getRegistryVersion()` | Latest registry version |
-| `getRegistryPointer()` | SSTORE2 pointer for the latest registry snapshot |
-| `getRegistryPointer(uint256 registryVersion)` | SSTORE2 pointer for a historical registry snapshot |
-| `getRegistryRoot()` / `getRegistryRoot(uint256)` | Chained registry root for the current or historical version |
-| `activatesAt(uint256 registryVersion)` | Unix timestamp when a version became live |
-| `retiredAt(uint256 registryVersion)` | Unix timestamp when a version was superseded |
-| `isLatestVersion(uint256 registryVersion)` | Whether a version is the current registry head |
-| `isNode(address node)` | Whether a node is currently active (not retired) |
-| `getTotalNodes()` | Number of key slots in the latest registry, holes included |
-| `nodeStatus(address)` | Eligibility status: `0` never, `1` active, `2` retired |
-
-Solidity also exposes public getters for `owner` and `nodeStatus`. Registry snapshots are stored in
-a private mapping and read through `getRegistryPointer`.
+| `getRegistryVersion()` | Newest version the mirror holds |
+| `getRegistryRoot()` / `getRegistryRoot(uint256)` | Root of the newest or of a given version, equal to Solana's |
+| `getRegistryPointer()` / `getRegistryPointer(uint256)` | SSTORE2 pointer of that version's node table |
+| `activatesAt(uint256 version)` | When Solana published the version, in unix seconds |
+| `retiredAt(uint256 version)` | When its successor was published |
+| `minSignatures(uint256 version)` | The lowest `signaturesRequired` the version accepts |
+| `isLatestVersion(uint256 version)` | Whether it is the newest version here |
+| `getTotalNodes()` | Node slots in the newest version, holes included |
+| `isNode(address node)` | Whether the newest version has a node with this address |
+| `providerOf(uint32 keyId)` | Whether the key is known, and its provider's member id |
+| `getProviderKey(uint32 keyId)` | Member id, active from, revoked at, and the key |
+| `getProviderLog()` | Provider log entries held and the log root after them |
+| `programId()`, `registrySourceId()`, `providerLogSourceId()`, `syncMaxAge()` | What the mirror pinned when it was deployed |
 
 ## Development
 
@@ -280,20 +237,16 @@ Gas probes live under `test/gas/` and are excluded from the default profile:
 FOUNDRY_PROFILE=gas forge test -vv
 ```
 
-The coverage profile excludes two full-table boundary tests (64 nodes, one with a provider in slot 191) that remain covered by
-the normal test suite but exceed Foundry's instrumentation gas ceiling under
-`forge coverage`.
-
 ### Test layout
 
 | Path | Purpose |
 | --- | --- |
-| `test/unit/` | Registry, admin, verification, bitmap, pubkey-blob, and Schnorr unit tests |
-| `test/integration/` | External fixture compatibility tests |
-| `test/gas/` | Gas probes for the verifier and registry |
-| `test/shared/VerifierTestBase.sol` | Shared signing and registry helpers |
-| `test/libs/LibSchnorrTestSign.sol` | Test-only Schnorr signing helper |
-| `test/fixtures/fixture.json` | Fixture data used by integration tests |
+| `test/unit/` | The verifier and the syncs, rule by rule, and the libraries |
+| `test/integration/` | The Rust reference's vectors (`scripts/convert-vectors.mjs`), the message format, and the SDK's attestation fixture |
+| `test/consumer/`, `test/examples/` | The consumer SDK and the example consumers |
+| `test/deploy/` | Pinned addresses, and a mirror built from the real devnet registry |
+| `test/gas/` | Gas probes |
+| `test/shared/VerifierTestBase.sol` | Shared helpers |
 
 CI runs formatting, build, normal tests, fuzz tests, and Forge lint.
 
@@ -308,30 +261,37 @@ CI runs formatting, build, normal tests, fuzz tests, and Forge lint.
 The predicted address depends on:
 
 - CREATE2 factory: `0x4e59b44847b379578588920cA78FbF26c0B4956C`
-- Salt: `keccak256("MOLPHA_VERIFIER_CHIVCHYN")`
-- Constructor args: `initialProtocolAdmin` (the pinned `PROTOCOL_ADMIN`)
+- Salt: `VERIFIER_SALT` in `script/libs/DeployConstants.sol`
+- Constructor args: the mirror state (below)
 - Compiler, optimizer, EVM version, and init code
 
 Override the salt with `DEPLOY_SALT` when you intentionally want a different address.
 
-### Dry run
+### Mirror state
+
+A verifier starts as a copy of the registry on Solana. Write that copy first; this only reads Solana:
 
 ```bash
-export PRIVATE_KEY=<protocol-admin-private-key>
-
-forge script script/Deploy.s.sol:Deploy \
-  --rpc-url <rpc-url>
+SOLANA_RPC_URL=<rpc-url> node scripts/mirror-state.mjs --program <program-id> \
+  --registry-source <0x...> --provider-log-source <0x...> --max-age <seconds> \
+  --out mirror-state.json
 ```
 
-### Broadcast
+The two source ids and `--max-age` are fixed for the contract's life. The deploy builds the verifier locally first and stops if its roots are not the ones Solana stores.
+
+Every chain deployed from the same file gets the same address. A file written after the registry changed gives another address, so keep the file you deployed with.
+
+### Deploy
 
 ```bash
-export PRIVATE_KEY=<protocol-admin-private-key>
+export PRIVATE_KEY=<deployer-private-key>
+export MIRROR_STATE=mirror-state.json
 
-forge script script/Deploy.s.sol:Deploy \
-  --rpc-url <rpc-url> \
-  --broadcast
+forge script script/Deploy.s.sol:Deploy --rpc-url <rpc-url>              # dry run
+forge script script/Deploy.s.sol:Deploy --rpc-url <rpc-url> --broadcast
 ```
+
+The deployer gets no rights over the contract.
 
 The deployment script is idempotent. If bytecode already exists at the predicted address, it skips deployment and writes the existing address to the output file.
 
@@ -347,116 +307,36 @@ The script maps common chain IDs to readable folder names, including `ethereum`,
 
 ### Several chains with one Alchemy key
 
-`scripts/multichain.sh` runs the deploy and the node registration on every chain in
+`scripts/multichain.sh` runs the deploy on every chain in
 `scripts/chains.txt` (or `--chains="eth-sepolia arb-sepolia"`), building each RPC URL from
 `ALCHEMY_API_KEY`. To change the chains, edit the list; a chain that is not in the script's
 `chain_info` table needs one line there (its Alchemy network name and chain ID).
 
 ```bash
 export ALCHEMY_API_KEY=<key>
-export PRIVATE_KEY=<deployer-or-owner-key>
+export PRIVATE_KEY=<deployer-key>
+export MIRROR_STATE=mirror-state.json
 
 scripts/multichain.sh status                      # read-only, every chain
 scripts/multichain.sh deploy                      # VERIFY=1 with ETHERSCAN_API_KEY also verifies sources
-scripts/multichain.sh add-nodes /path/to/nodes.json
 ```
 
 - Before sending anything it checks every chain: the RPC reports the expected chain ID and the
   CREATE2 factory is there. One failed check stops the run before any transaction.
-- `deploy` skips a chain that already has the verifier. `add-nodes` needs the owner's key and adds
-  the file's nodes, in order, only to an empty registry, so every chain ends at the same registry
-  version with the same slots. A registry that already holds them all is skipped; any other state
-  stops the run. Keep the nodes file outside the repository.
+- `deploy` skips a chain that already has the verifier. `status` shows each chain's version and roots.
 - It asks for confirmation before sending (`YES=1` skips it) and prints no key or keyed URL.
 - `anvil` in the chain list uses `ANVIL_RPC_URL` (default `http://127.0.0.1:8545`) instead of Alchemy.
 
-## Node registration
+## Keeping a mirror up to date
 
-Only the current `owner()` can add or remove nodes.
+A mirror moves only when somebody sends a batch. Until then it keeps verifying rounds of the versions it has, and answers `R_BAD_REGISTRY_VERSION` for newer ones and `R_BAD_QUORUM` for newer provider keys. The batches are public Solana data plus two ordinary Molpha attestations, so any relayer can do it; none is part of this repository.
 
-### Single node from a private key
+Two limits to know:
 
-`script/AddNode.s.sol` can derive the compressed public key and proof-of-possession from a node private key:
+- **Remove nodes in small steps.** A batch needs `2f + 1` signers whose keys it does not change. If one registry version removes or replaces so many nodes that fewer than that remain, the mirror can never take it and has to be deployed again.
+- **Do not leave a mirror unsynced for long.** The nodes it knows must still be able to sign when the batch arrives.
 
-```bash
-export PRIVATE_KEY=<protocol-admin-private-key>
-export VERIFIER=<verifier-address>
-export NODE_PRIVATE_KEY=<node-private-key>
-
-forge script script/AddNode.s.sol:AddNode \
-  --rpc-url <rpc-url> \
-  --broadcast
-```
-
-Example:
-
-```bash
-forge script script/AddNode.s.sol:AddNode \
-  --rpc-url https://avax-fuji.g.alchemy.com/v2/YOUR_API_KEY \
-  --broadcast
-```
-
-### Single node from precomputed proof data
-
-For production operations, prefer generating the node proof off-host and passing only public registration data to the admin script:
-
-```bash
-export PRIVATE_KEY=<protocol-admin-private-key>
-export VERIFIER=<verifier-address>
-export COMPRESSED_PUBKEY=0x02...
-export POP_SIGNATURE=0x...
-export POP_COMMITMENT=0x...
-
-forge script script/AddNode.s.sol:AddNode \
-  --rpc-url <rpc-url> \
-  --broadcast
-```
-
-### Batch registration
-
-Batch files support either a top-level `privateKeys` array:
-
-```json
-{
-  "privateKeys": [
-    "0x...",
-    "0x..."
-  ]
-}
-```
-
-or a `nodes` array that can mix private-key entries with precomputed proof entries:
-
-```json
-{
-  "nodes": [
-    {
-      "privateKey": "0x..."
-    },
-    {
-      "compressedPubKey": "0x02...",
-      "popSignature": "0x...",
-      "popCommitment": "0x..."
-    }
-  ]
-}
-```
-
-Run:
-
-```bash
-export PRIVATE_KEY=<protocol-admin-private-key>
-export VERIFIER=<verifier-address>
-export NODES_FILE=path/to/nodes.json
-
-forge script script/AddNode.s.sol:AddNode \
-  --rpc-url <rpc-url> \
-  --broadcast
-```
-
-Example JSON files live under `script/examples/`.
-
-Never commit `.env`, local node lists, private keys, or RPC credentials.
+Never commit `.env`, private keys, or RPC credentials.
 
 ## Integration checklist
 
@@ -478,13 +358,12 @@ function settle(IVerifier.Attestation calldata att) external {
 }
 ```
 
-See [`examples/`](examples) for three complete consumers and [`docs/consumer-sdk.md`](docs/consumer-sdk.md)
-for the full guide. What the library does and does not decide for you:
+See [`examples/`](examples) for three complete consumers for the common shapes. What the library does and does not decide for you:
 
 - **`Policy.minSignatures` is mandatory and is your own floor.** `sourceId` commits the source
   configuration, *not* the threshold — `signaturesRequired` is chosen by whoever requested the
-  attestation. Today there is no protocol minimum in the verifier beyond rejecting zero, so your
-  floor is the only floor.
+  attestation. The verifier only rejects a value below the registry version's own minimum, which is
+  never less than 3; anything stricter is yours to set.
 - **`verify` is `view`, so attestations replay forever.** Any state-mutating consumer needs
   `MolphaLib.Latest` (monotonic, one SSTORE — the default) or `MolphaLib.Consumed` (exact-once,
   unbounded growth, for out-of-order acceptance).
@@ -498,10 +377,10 @@ for the full guide. What the library does and does not decide for you:
 Integrating against the raw `IVerifier` instead? Then all of the above is yours to write, plus:
 
 - Pass the registry version used during off-chain signing, and respect version lifetimes:
-  `timestamp / 1000` must be at or after `activatesAt` (seconds), and non-latest versions expire
-  `PREVIOUS_GRACE` seconds after the successor activates.
+  `timestamp / 1000` must be at or after `activatesAt` (seconds), and a version expires
+  `REGISTRY_GRACE_SECONDS` after its successor was published.
 - A node keeps its slot for as long as it is registered; a removed node leaves a hole, and a later node may take it. Treat a slot as version-specific.
-- Build signer bitmaps with zero-based bit positions: bit `i` is key slot `i`. Any quorum of live slots verifies.
+- Build node bitmaps with zero-based bit positions: bit `i` is node slot `i`. Any quorum of live slots verifies.
 - Handle `false` returns and inspect `code` (`VerifyCodes`) rather than treating all failures alike.
 - Pin deployments, registry versions, and expected chain IDs in production configuration.
 

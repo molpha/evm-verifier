@@ -7,37 +7,38 @@ import {LibSecp256k1} from "./LibSecp256k1.sol";
 /// @title VerifierLib
 /// @notice Registry-entry packing and the pure/view math behind `Verifier.verify`.
 library VerifierLib {
-    /// @dev SSTORE2 blob index of the first encoded point: 1 STOP byte + 64-byte array head.
-    uint256 private constant KEYS_CODE_OFFSET = 65;
+    /// @dev SSTORE2 code offset of node slot 0's key: 1 STOP byte, then 64 bytes `x || y` per slot.
+    uint256 private constant KEYS_CODE_OFFSET = 1;
 
-    bytes32 private constant MESSAGE_PREFIX = keccak256("MOLPHA_MESSAGE_V1");
+    bytes32 private constant MESSAGE_PREFIX = keccak256("MOLPHA_MESSAGE_V2");
 
-    /// @notice Milliseconds per second. `timestamp` is unix milliseconds; `maxAge` and registry
-    ///         activation are in seconds.
+    /// @notice Milliseconds per second. `timestamp` is unix milliseconds; `maxAge` and every registry
+    ///         and provider-key time are in seconds.
     uint64 internal constant MILLIS_PER_SECOND = 1000;
 
-    /// @dev Packed registry entry (registry-v2):
-    ///      bits   0..159   SSTORE2 pointer
-    ///      bits 160..168   nodeCount (9): node key slots in the blob, holes included (at most 64)
-    ///      bits 169..195   reserved (27)
-    ///      bits 196..235   activatesAt unix seconds (40)
-    ///      bit  236         isLatest (1)
-    ///      bits 237..255   reserved (19)
-    uint256 private constant NODE_COUNT_SHIFT = 160;
-    uint256 private constant ACTIVATES_AT_SHIFT = 196;
-    uint256 private constant IS_LATEST_SHIFT = 236;
-    uint256 private constant COUNT_MASK = 0x1ff;
-    uint256 private constant TIMESTAMP_MASK = 0xffffffffff;
-    uint256 private constant IS_LATEST_MASK = uint256(1) << IS_LATEST_SHIFT;
+    /// @dev Packed registry entry:
+    ///      bits   0..159   SSTORE2 pointer of the node table
+    ///      bits 160..167   slotCount (8): node slots up to the last live one, holes included (0..64)
+    ///      bits 168..175   liveNodes (8): slots that hold a key (0..64)
+    ///      bits 176..183   minSignatures (8)
+    ///      bits 184..247   publishedAt, Solana unix seconds (64)
+    ///      bit  248        isLatest (1)
+    ///      bits 249..255   unused
+    uint256 private constant SLOT_COUNT_SHIFT = 160;
+    uint256 private constant LIVE_NODES_SHIFT = 168;
+    uint256 private constant MIN_SIGNATURES_SHIFT = 176;
+    uint256 private constant PUBLISHED_AT_SHIFT = 184;
+    uint256 private constant IS_LATEST_MASK = uint256(1) << 248;
 
     /// @dev `timestamp` (unix milliseconds) as unix seconds, the unit of `block.timestamp`
-    ///      and of `activatesAt`. Floors, so a timestamp up to 999 ms ahead of the chain clock still
+    ///      and of `publishedAt`. Floors, so a timestamp up to 999 ms ahead of the chain clock still
     ///      reads as the current second.
     function timestampSeconds(uint256 timestamp) internal pure returns (uint256) {
         return timestamp / MILLIS_PER_SECOND;
     }
 
-    function constructMessage(IVerifier.AttestationPayload calldata payload, uint256 signersBitmap)
+    /// @dev The 121-byte signed preimage, the same on every chain. See `docs/message-format.md`.
+    function constructMessage(IVerifier.AttestationPayload calldata payload, uint64 nodeBitmap, uint32 providerKeyId)
         internal
         pure
         returns (bytes32 message)
@@ -50,19 +51,10 @@ library VerifierLib {
                 payload.registryVersion,
                 payload.signaturesRequired,
                 payload.timestamp,
-                signersBitmap
+                nodeBitmap,
+                providerKeyId
             )
         );
-    }
-
-    /// @dev Reads a single key straight out of the SSTORE2 blob, without materialising the
-    ///      whole array in memory. `entry` is the packed slot; `extcodecopy` truncates its
-    ///      address operand to 160 bits, so the upper fields are discarded for free.
-    ///      Out-of-range indices and holes (removed nodes) read as the zero point.
-    function nodeAt(uint256 entry, uint256 blobIndex) internal view returns (LibSecp256k1.Point memory node) {
-        assembly ("memory-safe") {
-            extcodecopy(entry, node, add(KEYS_CODE_OFFSET, shl(6, blobIndex)), 64)
-        }
     }
 
     /// @dev Sum the node keys of every set bit in `nodeBits`, plus the seed key when there is one.
@@ -74,7 +66,7 @@ library VerifierLib {
     /// @return valid False when a set bit names no live node: it is past the last slot or on a hole,
     ///         and either reads as the zero point, which is no key. This is the bitmap's only bound
     ///         check for node bits, so it must run for every set bit.
-    /// @param nodeBits The node bits of the signers bitmap only (bits 0..63)
+    /// @param nodeBits The node bitmap (bits 0..63)
     /// @param seedX The x of a key already resolved outside the blob (the provider's), or 0 for none.
     ///        No secp256k1 point has x = 0, so 0 cannot be a key.
     /// @param seedY That key's y
@@ -120,7 +112,7 @@ library VerifierLib {
                         0x001f0d1e100c1d070f090b19131c1706010e11080a1a141802121b1503160405
                     )
                 )
-                // Blob layout: STOP byte + ABI head, then node i at offset KEYS_CODE_OFFSET + 64*i.
+                // Code layout: STOP byte, then node i at offset KEYS_CODE_OFFSET + 64*i.
                 extcodecopy(ptr, 0x00, add(KEYS_CODE_OFFSET, shl(6, pos)), 64)
                 x := mload(0x00)
                 y := mload(0x20)
@@ -208,29 +200,39 @@ library VerifierLib {
         aggPubKey = LibSecp256k1.toAffineModexpXYZ(ax, ay, az);
     }
 
-    function packEntry(address pointer, uint256 nodeCount_, uint256 activatesAtTs, bool isLatest_)
-        internal
-        pure
-        returns (uint256 entry)
-    {
-        entry = uint256(uint160(pointer)) | (nodeCount_ << NODE_COUNT_SHIFT) | (activatesAtTs << ACTIVATES_AT_SHIFT);
-        if (isLatest_) entry |= IS_LATEST_MASK;
+    function packEntry(
+        address pointer,
+        uint256 slotCount_,
+        uint256 liveNodes_,
+        uint8 minSignatures_,
+        uint64 publishedAt_
+    ) internal pure returns (uint256 entry) {
+        entry = uint256(uint160(pointer)) | (slotCount_ << SLOT_COUNT_SHIFT) | (liveNodes_ << LIVE_NODES_SHIFT)
+            | (uint256(minSignatures_) << MIN_SIGNATURES_SHIFT) | (uint256(publishedAt_) << PUBLISHED_AT_SHIFT)
+            | IS_LATEST_MASK;
     }
 
-    /// @dev Sets or clears the `isLatest` flag without touching any other packed field.
-    function withIsLatest(uint256 entry, bool isLatest_) internal pure returns (uint256) {
-        if (isLatest_) return entry | IS_LATEST_MASK;
+    /// @dev Marks a version as superseded, without touching any other packed field.
+    function superseded(uint256 entry) internal pure returns (uint256) {
         return entry & ~IS_LATEST_MASK;
     }
 
-    /// @dev Key slots in the blob, holes included. A removed node leaves a hole (the zero point),
-    ///      so this is not the number of live nodes. Trailing holes are trimmed.
-    function nodeCount(uint256 entry) internal pure returns (uint256) {
-        return (entry >> NODE_COUNT_SHIFT) & COUNT_MASK;
+    /// @dev Node slots up to the last live one. A removed node leaves a hole (the zero point), so
+    ///      this is not the number of live nodes.
+    function slotCount(uint256 entry) internal pure returns (uint256) {
+        return (entry >> SLOT_COUNT_SHIFT) & 0xff;
     }
 
-    function activatesAt(uint256 entry) internal pure returns (uint256) {
-        return (entry >> ACTIVATES_AT_SHIFT) & TIMESTAMP_MASK;
+    function liveNodes(uint256 entry) internal pure returns (uint256) {
+        return (entry >> LIVE_NODES_SHIFT) & 0xff;
+    }
+
+    function minSignatures(uint256 entry) internal pure returns (uint256) {
+        return (entry >> MIN_SIGNATURES_SHIFT) & 0xff;
+    }
+
+    function publishedAt(uint256 entry) internal pure returns (uint256) {
+        return (entry >> PUBLISHED_AT_SHIFT) & type(uint64).max;
     }
 
     function isLatest(uint256 entry) internal pure returns (bool) {

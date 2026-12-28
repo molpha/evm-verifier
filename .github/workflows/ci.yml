@@ -76,7 +76,7 @@ jobs:
           # Code lines only: natspec may still mention `vm.expectCall` as guidance.
           ! grep -rn --include='*.sol' -E '^[[:space:]]*[^/*[:space:]].*\bvm\.' src/test-utils/
           # Anything a consumer imports must advertise the loosened pragma.
-          for f in src/interfaces/IVerifier.sol src/consumer/MolphaLib.sol \
+          for f in src/interfaces/IVerifier.sol src/interfaces/IRegistryMirror.sol src/consumer/MolphaLib.sol \
                    src/consumer/MolphaAddresses.sol src/libs/VerifyCodes.sol \
                    src/test-utils/MockVerifier.sol examples/*.sol; do
             grep -qx 'pragma solidity >=0.8.4 <0.9.0;' "$f" || { echo "bad pragma: $f"; exit 1; }

@@ -1,70 +1,55 @@
 // SPDX-License-Identifier: Apache-2.0
 pragma solidity ^0.8.31;
 
+import {SSTORE2} from "solady/utils/SSTORE2.sol";
+
 /// @title ProviderRecordLib
-/// @notice One provider key record, packed in one storage word.
-/// @dev A provider slot holds a sequence of records, one per key it held. A record names the
-///      registry versions its key signs for, `[fromVersion, toVersion)`, so every version resolves
-///      the slot to the key that was there at that version, however the slot changed since.
-///      Layout:
-///      bits   0..159   SSTORE2 pointer to the key: `x ‖ y`, 64 bytes, big-endian
-///      bits 160..191   provider id
-///      bits 192..223   fromVersion: the version that added the key
-///      bits 224..255   toVersion: the version that removed it, 0 while it is live
-///      A zero word is no record: the pointer of a written record is never zero.
+/// @notice One provider key, split into what never changes and what does.
+/// @dev The immutable part, `x || y || u64 activeFrom`, is SSTORE2 code. The packed storage word is:
+///      bits   0..159   SSTORE2 pointer
+///      bits 160..191   memberId (32); member 0 is the Molpha signer
+///      bits 192..255   revokedAt, Solana unix seconds (64); 0 while the key is not revoked
+///      A zero word is no record, since the pointer is never zero.
 library ProviderRecordLib {
-    uint256 private constant ID_SHIFT = 160;
-    uint256 private constant FROM_SHIFT = 192;
-    uint256 private constant TO_SHIFT = 224;
-    uint256 private constant U32 = 0xffffffff;
+    uint256 private constant MEMBER_ID_SHIFT = 160;
+    uint256 private constant REVOKED_AT_SHIFT = 192;
 
-    /// @dev SSTORE2 data starts after its one-byte STOP prefix.
-    uint256 private constant KEY_CODE_OFFSET = 1;
-
-    function pack(address pointer, uint32 providerId, uint256 addedAt) internal pure returns (uint256 record) {
-        record = uint256(uint160(pointer)) | (uint256(providerId) << ID_SHIFT) | (addedAt << FROM_SHIFT);
+    function store(uint32 memberId_, uint64 activeFrom, bytes32 x, bytes32 y) internal returns (uint256 record) {
+        address pointer = SSTORE2.write(abi.encodePacked(x, y, activeFrom));
+        record = uint256(uint160(pointer)) | (uint256(memberId_) << MEMBER_ID_SHIFT);
     }
 
-    /// @dev The record with its toVersion set: the key stops signing at `version`.
-    function closedAt(uint256 record, uint256 version) internal pure returns (uint256) {
-        return record | (version << TO_SHIFT);
+    /// @dev Only for a record that is not revoked.
+    function revokedFrom(uint256 record, uint64 at) internal pure returns (uint256) {
+        return record | (uint256(at) << REVOKED_AT_SHIFT);
     }
 
-    function keyPointer(uint256 record) internal pure returns (address) {
+    function memberId(uint256 record) internal pure returns (uint32) {
         // forge-lint: disable-next-line(unsafe-typecast)
-        return address(uint160(record));
+        return uint32(record >> MEMBER_ID_SHIFT);
     }
 
-    function id(uint256 record) internal pure returns (uint32) {
-        // forge-lint: disable-next-line(unsafe-typecast)
-        return uint32(record >> ID_SHIFT);
+    function revokedAt(uint256 record) internal pure returns (uint256) {
+        return record >> REVOKED_AT_SHIFT;
     }
 
-    function fromVersion(uint256 record) internal pure returns (uint256) {
-        return (record >> FROM_SHIFT) & U32;
-    }
-
-    function toVersion(uint256 record) internal pure returns (uint256) {
-        return record >> TO_SHIFT;
-    }
-
-    function isLive(uint256 record) internal pure returns (bool) {
-        return record != 0 && toVersion(record) == 0;
-    }
-
-    /// @dev Whether the record's key signs for `version`. False for the zero record.
-    function covers(uint256 record, uint256 version) internal pure returns (bool) {
-        if (record == 0) return false;
-        uint256 to = toVersion(record);
-        return fromVersion(record) <= version && (to == 0 || version < to);
-    }
-
-    /// @dev The record's key as affine coordinates: one code read of 64 bytes.
-    function key(uint256 record) internal view returns (uint256 x, uint256 y) {
+    /// @dev The key and the second it became active. Zeros for a zero record.
+    function load(uint256 record) internal view returns (uint256 x, uint256 y, uint256 activeFrom) {
         assembly ("memory-safe") {
-            extcodecopy(record, 0x00, KEY_CODE_OFFSET, 64)
-            x := mload(0x00)
-            y := mload(0x20)
+            // `activeFrom` lands on the first 8 bytes of a word past the scratch space, so it is read
+            // into free memory. `extcodecopy` drops the upper fields of its address operand.
+            let ptr := mload(0x40)
+            extcodecopy(record, ptr, 1, 72)
+            x := mload(ptr)
+            y := mload(add(ptr, 0x20))
+            activeFrom := shr(192, mload(add(ptr, 0x40)))
         }
+    }
+
+    /// @dev Whether a round dated `ts` (seconds) may carry the key:
+    ///      `activeFrom <= ts && (revokedAt == 0 || ts < revokedAt)`. This chain's clock plays no part.
+    function activeAt(uint256 record, uint256 activeFrom, uint256 ts) internal pure returns (bool) {
+        uint256 revoked = revokedAt(record);
+        return activeFrom <= ts && (revoked == 0 || ts < revoked);
     }
 }

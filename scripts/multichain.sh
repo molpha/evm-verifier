@@ -1,25 +1,24 @@
 #!/usr/bin/env bash
-# Deploy the Verifier and register nodes on several EVM chains through one Alchemy key.
+# Deploy the Verifier on several EVM chains through one Alchemy key.
 #
-#   scripts/multichain.sh status                 read-only: chain ID, CREATE2 factory, verifier, owner, nodes
+#   scripts/multichain.sh status                 read-only: chain ID, CREATE2 factory, verifier, registry version
 #   scripts/multichain.sh deploy                 script/Deploy.s.sol on every chain that has no verifier yet
-#   scripts/multichain.sh add-nodes <nodes.json> script/AddNode.s.sol on every chain whose registry is empty
 #
 # Chains: --chains="eth-sepolia arb-sepolia", or CHAINS="...", or else scripts/chains.txt (one per
 # line, # comments). Names are the keys of chain_info below; add a line there for a new chain.
 #
 # Environment (exported, or in .env at the repository root):
 #   ALCHEMY_API_KEY    one key for every chain (anvil needs none)
-#   PRIVATE_KEY        deploy: any funded key (the owner is the pinned PROTOCOL_ADMIN);
-#                      add-nodes: the owner's key
+#   PRIVATE_KEY        deploy: any funded key (the verifier has no owner)
+#   MIRROR_STATE       the state file from scripts/mirror-state.mjs (default mirror-state.json). It is
+#                      part of the address: the same file gives the same address on every chain
 #   VERIFY=1           also verify the source (deploy), with ETHERSCAN_API_KEY (Etherscan API v2: one key)
-#   YES=1              skip the confirmation before deploy and add-nodes
+#   YES=1              skip the confirmation before deploy
 #   DEPLOY_SALT        as Deploy.s.sol: a different salt, so a different address
 #
 # Every chain is checked before anything is sent: its RPC must report the expected chain ID and
-# carry the CREATE2 factory. If one check fails, nothing is sent anywhere. Nodes are added only to
-# an empty registry, in the file's order, so every chain ends at the same registry version with the
-# same slots; a registry that already holds them all is skipped, and any other state is an error.
+# carry the CREATE2 factory. If one check fails, nothing is sent anywhere. A deployed verifier follows
+# the registry through syncs, so its version may be ahead of the state file's.
 # Keys and keyed RPC URLs are never printed.
 set -euo pipefail
 
@@ -67,7 +66,7 @@ chain_info() {
 }
 
 die() { echo "error: $*" >&2; exit 1; }
-usage() { sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,5p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 
 # Replace every secret in the output with ***.
 SECRETS=()
@@ -82,7 +81,6 @@ mask() {
   if [[ -n "$expr" ]]; then sed -u "$expr"; else cat; fi
 }
 
-lower() { echo "$1" | tr 'A-F' 'a-f'; }
 call() { cast call "$1" "$2" --rpc-url "$3" 2>/dev/null | awk '{print $1}'; }
 
 rpc_url() {
@@ -98,18 +96,16 @@ rpc_url() {
 CMD=${1:-}
 [[ -n "$CMD" ]] || usage
 shift
-NODES_FILE=""
 for arg in "$@"; do
   case "$arg" in
     --chains=*) CHAINS="${arg#--chains=}" ;;
     -h | --help) usage ;;
     -*) die "unknown option $arg" ;;
-    *) NODES_FILE="$arg" ;;
+    *) usage ;;
   esac
 done
 case "$CMD" in
-  status | deploy) [[ -z "$NODES_FILE" ]] || die "$CMD takes no file" ;;
-  add-nodes) [[ -n "$NODES_FILE" && -f "$NODES_FILE" ]] || die "add-nodes needs an existing nodes file" ;;
+  status | deploy) ;;
   *) usage ;;
 esac
 
@@ -120,48 +116,10 @@ fi
 read -r -a CHAIN_LIST <<<"$CHAINS"
 ((${#CHAIN_LIST[@]} > 0)) || die "the chain list is empty"
 
-for tool in forge cast jq python3; do command -v "$tool" >/dev/null || die "$tool not found"; done
+for tool in forge cast jq; do command -v "$tool" >/dev/null || die "$tool not found"; done
 
-# The nodes file, in registry order: NODE_KIND[j] is "key" (NODE_A = private key) or "proof"
-# (NODE_A = compressed key, NODE_B = PoP signature, NODE_C = PoP commitment); NODE_X[j] is the
-# key's x coordinate, which is how a chain's stored slots are compared with the file.
-NODE_KIND=() NODE_A=() NODE_B=() NODE_C=() NODE_X=()
-if [[ "$CMD" == add-nodes ]]; then
-  while IFS=$'\t' read -r kind a b c; do
-    j=${#NODE_KIND[@]}
-    NODE_KIND[$j]=$kind NODE_A[$j]=$a NODE_B[$j]=$b NODE_C[$j]=$c
-    if [[ "$kind" == key ]]; then
-      SECRETS+=("$a" "${a#0x}")
-      pub=$(cast wallet public-key --private-key "$a") || die "node $((j + 1)): not a private key"
-      NODE_X[$j]=$(lower "${pub#0x}" | cut -c1-64)
-    else
-      [[ "$a" =~ ^0x0[23][0-9a-fA-F]{64}$ ]] || die "node $((j + 1)): compressedPubKey must be 33 bytes"
-      NODE_X[$j]=$(lower "${a:4}")
-    fi
-  done < <(jq -r '
-    def hex: tostring | if startswith("0x") then . else "0x" + . end;
-    if has("privateKeys") then .privateKeys[] | ["key", hex, "-", "-"]
-    elif has("nodes") then .nodes[] |
-      if has("privateKey") then ["key", (.privateKey | hex), "-", "-"]
-      elif (.evm.privateKey? // null) != null then ["key", (.evm.privateKey | hex), "-", "-"]
-      else ["proof", .compressedPubKey, .popSignature, .popCommitment] end
-    else empty end | @tsv' "$NODES_FILE")
-  ((${#NODE_KIND[@]} > 0)) || die "$NODES_FILE has neither privateKeys nor nodes"
-  dup=$(printf '%s\n' "${NODE_X[@]}" | sort | uniq -d | head -1)
-  [[ -z "$dup" ]] || die "$NODES_FILE lists one key twice"
-fi
-
-# The x coordinates of a chain's current registry slots (0 for a hole), in slot order.
-chain_xs() {
-  local pointer
-  pointer=$(call "$PREDICTED" 'getRegistryPointer()(address)' "$1")
-  cast code "$pointer" --rpc-url "$1" | python3 -I -c '
-import sys
-h = sys.stdin.read().strip()[4:]          # 0x, then the SSTORE2 STOP byte
-w = [h[i:i + 64] for i in range(0, len(h), 64)]
-n = int(w[1], 16)                         # abi.encode(Point[]): offset, length, (x, y)...
-print(" ".join(format(int(w[2 + 2 * k], 16), "064x") for k in range(n)))'
-}
+export MIRROR_STATE=${MIRROR_STATE:-mirror-state.json}
+[[ -f "$MIRROR_STATE" ]] || die "no state file $MIRROR_STATE; write it with scripts/mirror-state.mjs"
 
 main() {
 NEED_ALCHEMY=0
@@ -177,25 +135,27 @@ fi
 SENDER=""
 if [[ -n "${PRIVATE_KEY:-}" ]]; then SENDER=$(cast wallet address --private-key "$PRIVATE_KEY"); fi
 
-EXPECTED_NODES=${#NODE_KIND[@]}
-
 # --- the address every chain gets ---------------------------------------------------------------
 echo "Building..."
 forge build --quiet
 CONSTANTS=script/libs/DeployConstants.sol
-ADMIN=$(grep -oE 'PROTOCOL_ADMIN = 0x[0-9a-fA-F]{40}' "$CONSTANTS" | grep -oE '0x[0-9a-fA-F]{40}')
 SALT_TEXT=$(grep -oE 'VERIFIER_SALT = keccak256\("[^"]+"\)' "$CONSTANTS" | sed -E 's/.*"([^"]+)".*/\1/')
-[[ -n "$ADMIN" && -n "$SALT_TEXT" ]] || die "could not read PROTOCOL_ADMIN or VERIFIER_SALT from $CONSTANTS"
+[[ -n "$SALT_TEXT" ]] || die "could not read VERIFIER_SALT from $CONSTANTS"
+# The constructor: (MirrorConfig, InitialRegistry, bytes[]), as script/libs/MirrorState.sol encodes it.
+ARGS=$(cast abi-encode 'constructor((bytes32,bytes32,bytes32,uint64),(uint32,bytes32,uint64,uint8,bytes),bytes[])' \
+  "$(jq -r '.config | "(\(.programId),\(.registrySourceId),\(.providerLogSourceId),\(.maxAge))"' "$MIRROR_STATE")" \
+  "$(jq -r '.registry | "(\(.version),\(.previousRoot),\(.publishedAt),\(.minSignatures),\(.nodeKeys))"' "$MIRROR_STATE")" \
+  "$(jq -r '"[" + (.providerLog | join(",")) + "]"' "$MIRROR_STATE")")
 SALT=${DEPLOY_SALT:-$(cast keccak "$SALT_TEXT")}
-INIT_CODE="$(forge inspect Verifier bytecode)$(cast abi-encode 'constructor(address)' "$ADMIN" | sed 's/^0x//')"
+INIT_CODE="$(forge inspect Verifier bytecode)${ARGS#0x}"
 INIT_CODE_HASH=$(cast keccak "$INIT_CODE")
 PREDICTED=$(cast create2 --deployer "$FACTORY" --salt "$SALT" --init-code-hash "$INIT_CODE_HASH" | grep -oE '0x[0-9a-fA-F]{40}' | tail -1)
 RECORDED_HASH=$(jq -r '.verifier.initCodeHash // empty' deployments.json 2>/dev/null || true)
 
-echo "Owner (PROTOCOL_ADMIN):  $ADMIN"
+echo "Mirror state:            $MIRROR_STATE (registry version $(jq .registry.version "$MIRROR_STATE"))"
 echo "Salt:                    $SALT"
 echo "Init code hash:          $INIT_CODE_HASH"
-if [[ -n "$RECORDED_HASH" && "$RECORDED_HASH" != "$INIT_CODE_HASH" ]]; then
+if [[ -n "$RECORDED_HASH" && ! "$RECORDED_HASH" =~ ^0x0+$ && "$RECORDED_HASH" != "$INIT_CODE_HASH" ]]; then
   echo "                         (deployments.json records $RECORDED_HASH: the build differs from the recorded one)"
 fi
 echo "Verifier address:        $PREDICTED"
@@ -203,19 +163,18 @@ if [[ -n "$SENDER" ]]; then echo "Sender:                  $SENDER"; fi
 echo
 
 # --- preflight: read every chain before sending anything ----------------------------------------
-URL=() STATE=() OWNER=() NODES=() VERSION=()
+URL=() DEPLOYED=() NODES=() VERSION=()
 FAILED=0
-printf '%-20s %-9s %-8s %-9s %-8s %-6s %-8s %s\n' CHAIN CHAIN_ID FACTORY VERIFIER OWNER NODES VERSION BALANCE
+printf '%-20s %-9s %-8s %-9s %-6s %-8s %s\n' CHAIN CHAIN_ID FACTORY VERIFIER SLOTS VERSION BALANCE
 for i in "${!CHAIN_LIST[@]}"; do
   c=${CHAIN_LIST[$i]}
   read -r net want_id <<<"$(chain_info "$c")"
   url=$(rpc_url "$net")
   URL[$i]=$url
-  OWNER[$i]=- NODES[$i]=- VERSION[$i]=- STATE[$i]=ok
+  DEPLOYED[$i]=no NODES[$i]=- VERSION[$i]=-
   got_id=$(cast chain-id --rpc-url "$url" 2>/dev/null || echo "?")
   if [[ "$got_id" != "$want_id" ]]; then
     printf '%-20s %-9s %s\n' "$c" "$got_id" "expected chain ID $want_id (or the RPC did not answer)"
-    STATE[$i]=bad
     FAILED=1
     continue
   fi
@@ -223,20 +182,15 @@ for i in "${!CHAIN_LIST[@]}"; do
   [[ "$(cast code "$FACTORY" --rpc-url "$url" 2>/dev/null)" != 0x ]] || factory=no
   if [[ "$(cast code "$PREDICTED" --rpc-url "$url" 2>/dev/null)" != 0x ]]; then
     verifier=yes
-    OWNER[$i]=$(call "$PREDICTED" 'owner()(address)' "$url")
+    DEPLOYED[$i]=yes
     NODES[$i]=$(call "$PREDICTED" 'getTotalNodes()(uint256)' "$url")
     VERSION[$i]=$(call "$PREDICTED" 'getRegistryVersion()(uint256)' "$url")
   fi
   balance=-
   if [[ -n "$SENDER" ]]; then balance=$(cast balance "$SENDER" --ether --rpc-url "$url" 2>/dev/null || echo "?"); fi
-  owner_mark=${OWNER[$i]}
-  if [[ "$owner_mark" != - ]]; then
-    if [[ "$(lower "$owner_mark")" == "$(lower "$ADMIN")" ]]; then owner_mark=admin; else owner_mark=OTHER; fi
-  fi
-  printf '%-20s %-9s %-8s %-9s %-8s %-6s %-8s %s\n' "$c" "$got_id" "$factory" "$verifier" "$owner_mark" "${NODES[$i]}" "${VERSION[$i]}" "$balance"
+  printf '%-20s %-9s %-8s %-9s %-6s %-8s %s\n' "$c" "$got_id" "$factory" "$verifier" "${NODES[$i]}" "${VERSION[$i]}" "$balance"
   if [[ "$factory" == no && "$verifier" == no ]]; then
     echo "  no CREATE2 factory at $FACTORY here, so the verifier cannot get the same address"
-    STATE[$i]=bad
     FAILED=1
   fi
 done
@@ -245,35 +199,15 @@ done
 ((FAILED == 0)) || die "a chain failed its checks; nothing was sent"
 
 # --- plan --------------------------------------------------------------------------------------
-ACTION=() START=()
 TODO=0
-for i in "${!CHAIN_LIST[@]}"; do
-  c=${CHAIN_LIST[$i]}
-  if [[ "$CMD" == deploy ]]; then
-    if [[ "${OWNER[$i]}" != - ]]; then ACTION[$i]=skip; else ACTION[$i]=deploy; TODO=1; fi
-    continue
-  fi
-  [[ "${OWNER[$i]}" != - ]] || die "$c: no verifier at $PREDICTED; deploy first"
-  [[ "$(lower "${OWNER[$i]}")" == "$(lower "$SENDER")" ]] || die "$c: owner is ${OWNER[$i]}, not the PRIVATE_KEY address $SENDER"
-  # Without removals the registry is the file's first k keys at version k: add the rest in order.
-  have=()
-  read -r -a have <<<"$(chain_xs "${URL[$i]}")"
-  k=${#have[@]}
-  ok=1
-  if [[ "${NODES[$i]}" != "$k" || "${VERSION[$i]}" != "$k" || $k -gt $EXPECTED_NODES ]]; then ok=0; fi
-  for ((j = 0; ok && j < k; j++)); do [[ "${have[$j]}" == "${NODE_X[$j]}" ]] || ok=0; done
-  ((ok)) || die "$c: the registry (${NODES[$i]} slots, version ${VERSION[$i]}) is not the first nodes of $NODES_FILE in order. Fix it by hand."
-  START[$i]=$k
-  if ((k == EXPECTED_NODES)); then ACTION[$i]=skip; else ACTION[$i]=add; TODO=1; fi
-done
-
 echo
 for i in "${!CHAIN_LIST[@]}"; do
-  case "${ACTION[$i]}" in
-    deploy) echo "  ${CHAIN_LIST[$i]}: deploy the verifier" ;;
-    add) echo "  ${CHAIN_LIST[$i]}: add nodes $((START[$i] + 1)) to $EXPECTED_NODES of $NODES_FILE" ;;
-    skip) echo "  ${CHAIN_LIST[$i]}: nothing to do" ;;
-  esac
+  if [[ "${DEPLOYED[$i]}" == yes ]]; then
+    echo "  ${CHAIN_LIST[$i]}: nothing to do"
+  else
+    echo "  ${CHAIN_LIST[$i]}: deploy the verifier"
+    TODO=1
+  fi
 done
 ((TODO)) || { echo "Nothing to send."; return 0; }
 if [[ "${YES:-0}" != 1 ]]; then
@@ -287,61 +221,27 @@ fi
 # Gas limits come from the chain's own eth_estimateGas (times forge's 130%), not from forge's local
 # EVM. Chains price contract creation differently: Sepolia charged about 1,500 gas per code byte in
 # November 2026 against 200 elsewhere, so a limit from the local EVM ran the deploy out of gas.
-# Deploy and addNode both create contracts (the verifier, then one SSTORE2 key blob per version).
+# The deployment also creates the SSTORE2 blobs of the node table and of each provider key.
 GAS_FROM_CHAIN=(--skip-simulation)
 RESULT=()
 for i in "${!CHAIN_LIST[@]}"; do
   c=${CHAIN_LIST[$i]}
   url=${URL[$i]}
-  RESULT[$i]=${ACTION[$i]}
-  [[ "${ACTION[$i]}" != skip ]] || continue
+  RESULT[$i]="already deployed"
+  [[ "${DEPLOYED[$i]}" == no ]] || continue
   echo
   echo "=== $c"
-  if [[ "${ACTION[$i]}" == deploy ]]; then
-    args=(script script/Deploy.s.sol:Deploy --rpc-url "$url" --broadcast "${GAS_FROM_CHAIN[@]}")
-    if [[ "${VERIFY:-0}" == 1 ]]; then args+=(--verify --etherscan-api-key "$ETHERSCAN_API_KEY"); fi
-    set +e
-    forge "${args[@]}"
-    status=$?
-    set -e
-    if [[ "$(cast code "$PREDICTED" --rpc-url "$url" 2>/dev/null)" != 0x ]]; then
-      RESULT[$i]="deployed"
-      ((status == 0)) || RESULT[$i]="deployed (forge exited $status: source verification?)"
-    else
-      RESULT[$i]="FAILED (forge exited $status)"
-    fi
+  args=(script script/Deploy.s.sol:Deploy --rpc-url "$url" --broadcast "${GAS_FROM_CHAIN[@]}")
+  if [[ "${VERIFY:-0}" == 1 ]]; then args+=(--verify --etherscan-api-key "$ETHERSCAN_API_KEY"); fi
+  set +e
+  forge "${args[@]}"
+  status=$?
+  set -e
+  if [[ "$(cast code "$PREDICTED" --rpc-url "$url" 2>/dev/null)" != 0x ]]; then
+    RESULT[$i]="deployed, registry version $(call "$PREDICTED" 'getRegistryVersion()(uint256)' "$url")"
+    ((status == 0)) || RESULT[$i]="deployed (forge exited $status: source verification?)"
   else
-    # One AddNode run per node, its key in the environment: forge reads no file outside the repo.
-    RESULT[$i]=""
-    for ((j = START[$i]; j < EXPECTED_NODES; j++)); do
-      echo "--- node $((j + 1)) of $EXPECTED_NODES"
-      set +e
-      if [[ "${NODE_KIND[$j]}" == key ]]; then
-        VERIFIER="$PREDICTED" NODE_PRIVATE_KEY="${NODE_A[$j]}" \
-          forge script script/AddNode.s.sol:AddNode --rpc-url "$url" --broadcast "${GAS_FROM_CHAIN[@]}"
-      else
-        VERIFIER="$PREDICTED" COMPRESSED_PUBKEY="${NODE_A[$j]}" POP_SIGNATURE="${NODE_B[$j]}" POP_COMMITMENT="${NODE_C[$j]}" \
-          forge script script/AddNode.s.sol:AddNode --rpc-url "$url" --broadcast "${GAS_FROM_CHAIN[@]}"
-      fi
-      status=$?
-      set -e
-      if [[ "$(call "$PREDICTED" 'getTotalNodes()(uint256)' "$url")" != "$((j + 1))" ]]; then
-        RESULT[$i]="FAILED at node $((j + 1)) (forge exited $status); rerun to continue from it"
-        break
-      fi
-    done
-    if [[ -z "${RESULT[$i]}" ]]; then
-      version=$(call "$PREDICTED" 'getRegistryVersion()(uint256)' "$url")
-      have=()
-      read -r -a have <<<"$(chain_xs "$url")"
-      match=1
-      for ((j = 0; j < EXPECTED_NODES; j++)); do [[ "${have[$j]:-}" == "${NODE_X[$j]}" ]] || match=0; done
-      if ((match)) && [[ ${#have[@]} == "$EXPECTED_NODES" && "$version" == "$EXPECTED_NODES" ]]; then
-        RESULT[$i]="added: $EXPECTED_NODES nodes, registry version $version, slots match the file"
-      else
-        RESULT[$i]="FAILED: registry version $version, slots differ from the file"
-      fi
-    fi
+    RESULT[$i]="FAILED (forge exited $status)"
   fi
 done
 

@@ -17,8 +17,7 @@ contract StructuredPayloadTest is Test {
 
     function setUp() public {
         vm.warp(1_700_000_000);
-        signer = new MolphaTestSigner();
-        signer.registerNodes(8);
+        signer = new MolphaTestSigner(8);
         sink = new StructuredPayload(IVerifier(address(signer.verifier())), SOURCE, MIN_SIGS, MolphaLib.NO_MAX_AGE);
     }
 
@@ -75,7 +74,7 @@ contract StructuredPayloadTest is Test {
         sink.ingest(first, fields);
 
         // Publish a new registry version, then re-attest the identical observation under it.
-        signer.registerNodes(1);
+        signer.addNode();
         IVerifier.Attestation memory second = signer.attestFields(SOURCE, fields, MIN_SIGS, ts);
         assertTrue(second.payload.registryVersion > first.payload.registryVersion, "version must advance");
 

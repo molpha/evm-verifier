@@ -3,107 +3,49 @@ pragma solidity ^0.8.31;
 
 import {Test} from "forge-std/Test.sol";
 
+import {ProviderRecordLib} from "../../src/libs/ProviderRecordLib.sol";
 import {VerifierLib} from "../../src/libs/VerifierLib.sol";
 
-/// @dev Every registry version lives in one packed word, so a shift or mask that overlaps a
-///      neighbouring field silently corrupts state that `verify` later trusts. These tests pin
-///      the layout documented in `VerifierLib` and the independence of each field.
-contract VerifierLibPackingTest is Test {
+/// @notice The two packed storage words: every field survives next to any others.
+contract PackingTest is Test {
     using VerifierLib for uint256;
+    using ProviderRecordLib for uint256;
 
-    uint256 internal constant MAX_COUNT = 256; // MAX_NODES; the 9-bit fields hold up to 511
-    uint256 internal constant MAX_TIMESTAMP = (uint256(1) << 40) - 1;
+    function testFuzz_registryEntry(
+        address pointer,
+        uint8 slotCount,
+        uint8 liveNodes,
+        uint8 minSignatures,
+        uint64 publishedAt
+    ) public pure {
+        uint256 entry = VerifierLib.packEntry(pointer, slotCount, liveNodes, minSignatures, publishedAt);
+        for (uint256 i; i < 2; ++i) {
+            assertEq(entry.pointerOf(), pointer);
+            assertEq(entry.slotCount(), slotCount);
+            assertEq(entry.liveNodes(), liveNodes);
+            assertEq(entry.minSignatures(), minSignatures);
+            assertEq(entry.publishedAt(), publishedAt);
+            assertEq(entry.isLatest(), i == 0);
+            entry = entry.superseded();
+        }
+    }
 
-    /// @dev Bits the layout marks reserved: 169..195 and 237..255.
-    uint256 internal constant RESERVED_MASK = (((uint256(1) << 27) - 1) << 169) | (((uint256(1) << 19) - 1) << 237);
-
-    function _assertFields(uint256 entry, address pointer, uint256 nodeCount, uint256 activatesAt, bool isLatest)
-        internal
-        pure
+    function testFuzz_providerRecord(uint32 memberId, uint64 activeFrom, uint64 revokedAt, bytes32 x, bytes32 y)
+        public
     {
-        assertEq(entry.pointerOf(), pointer, "pointer");
-        assertEq(entry.nodeCount(), nodeCount, "nodeCount");
-        assertEq(entry.activatesAt(), activatesAt, "activatesAt");
-        assertEq(entry.isLatest(), isLatest, "isLatest");
+        uint256 record = ProviderRecordLib.store(memberId, activeFrom, x, y);
+        assertEq(record.revokedAt(), 0);
+        record = record.revokedFrom(revokedAt);
+        assertEq(record.memberId(), memberId);
+        assertEq(record.revokedAt(), revokedAt);
+        (uint256 px, uint256 py, uint256 from) = record.load();
+        assertEq(bytes32(px), x);
+        assertEq(bytes32(py), y);
+        assertEq(from, activeFrom);
     }
 
-    // ---------------------------------------------------------------------
-    // packEntry round-trip
-    // ---------------------------------------------------------------------
-
-    function test_packEntry_roundTripsEveryFieldAtItsMaximum() public pure {
-        address pointer = address(type(uint160).max);
-        uint256 entry = VerifierLib.packEntry(pointer, MAX_COUNT, MAX_TIMESTAMP, true);
-
-        _assertFields(entry, pointer, MAX_COUNT, MAX_TIMESTAMP, true);
-    }
-
-    /// @dev The genesis entry: only the pointer and `isLatest` are set, and it must still read as
-    ///      a live version rather than as the "does not exist" zero word.
-    function test_packEntry_genesisShapeIsNonZeroAndLatest() public pure {
-        address pointer = address(uint160(0xBEEF));
-        uint256 entry = VerifierLib.packEntry(pointer, 0, 0, true);
-
-        assertTrue(entry != 0, "a published version is never the zero word");
-        _assertFields(entry, pointer, 0, 0, true);
-    }
-
-    /// @dev Bits 169..177 used to hold the redundancy buffer; the field is gone, and its bits stay clear.
-    function test_packEntry_leavesTheRetiredBufferBitsClear() public pure {
-        uint256 entry = VerifierLib.packEntry(address(type(uint160).max), MAX_COUNT, MAX_TIMESTAMP, true);
-        assertEq(entry & RESERVED_MASK, 0, "reserved bits must stay available for future fields");
-    }
-
-    function testFuzz_packEntry_roundTripsWithinDocumentedBounds(
-        address pointer,
-        uint16 nodeCountSeed,
-        uint64 activatesAtSeed,
-        bool isLatest
-    ) public pure {
-        uint256 nodeCount = uint256(nodeCountSeed) % (MAX_COUNT + 1);
-        uint256 activatesAt = uint256(activatesAtSeed) & MAX_TIMESTAMP;
-
-        uint256 entry = VerifierLib.packEntry(pointer, nodeCount, activatesAt, isLatest);
-
-        _assertFields(entry, pointer, nodeCount, activatesAt, isLatest);
-        assertEq(entry & RESERVED_MASK, 0, "reserved bits");
-    }
-
-    // ---------------------------------------------------------------------
-    // withIsLatest
-    // ---------------------------------------------------------------------
-
-    /// @dev The contract only ever clears this flag (on the superseded version), but the setter arm
-    ///      is part of the packing contract and must not disturb neighbouring fields either.
-    function test_withIsLatest_togglesBothDirectionsAndIsIdempotent() public pure {
-        uint256 entry = VerifierLib.packEntry(address(uint160(0xABCD)), 4, 1_700_000_000, true);
-
-        uint256 cleared = entry.withIsLatest(false);
-        assertFalse(cleared.isLatest());
-        assertEq(cleared.withIsLatest(false), cleared, "clearing twice is a no-op");
-
-        uint256 restored = cleared.withIsLatest(true);
-        assertTrue(restored.isLatest());
-        assertEq(restored, entry, "toggling back reproduces the original word");
-        assertEq(restored.withIsLatest(true), restored, "setting twice is a no-op");
-    }
-
-    function testFuzz_withIsLatest_touchesOnlyTheFlagBit(
-        address pointer,
-        uint16 nodeCountSeed,
-        uint64 activatesAtSeed,
-        bool startLatest,
-        bool target
-    ) public pure {
-        uint256 nodeCount = uint256(nodeCountSeed) % (MAX_COUNT + 1);
-        uint256 activatesAt = uint256(activatesAtSeed) & MAX_TIMESTAMP;
-
-        uint256 entry = VerifierLib.packEntry(pointer, nodeCount, activatesAt, startLatest);
-        uint256 updated = entry.withIsLatest(target);
-
-        _assertFields(updated, pointer, nodeCount, activatesAt, target);
-
-        uint256 flagBit = uint256(1) << 236;
-        assertEq(updated & ~flagBit, entry & ~flagBit, "every bit outside the flag is preserved");
+    function test_aZeroRecordLoadsZeros() public view {
+        (uint256 x, uint256 y, uint256 from) = uint256(0).load();
+        assertEq(x | y | from, 0);
     }
 }

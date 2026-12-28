@@ -1,109 +1,35 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.31;
 
+import {Vm} from "forge-std/Vm.sol";
 import {console2} from "forge-std/Test.sol";
 
-import {Verifier} from "../../src/Verifier.sol";
 import {IVerifier} from "../../src/interfaces/IVerifier.sol";
-import {VerifyCodes} from "../../src/libs/VerifyCodes.sol";
 import {VerifierTestBase} from "../shared/VerifierTestBase.sol";
 
-/// @dev Run with `FOUNDRY_PROFILE=gas forge test -vv`.
+/// @dev Run with `FOUNDRY_PROFILE=gas forge test -vv`. Execution plus calldata plus the 21,000 of a
+///      transaction, with cold storage: what the call costs on its own.
 contract VerifierGasTest is VerifierTestBase {
     uint256 internal constant BASE_TRANSACTION_GAS = 21_000;
 
-    struct Scenario {
-        uint256 nodeCount;
-        uint256 threshold;
-    }
-
-    struct BenchmarkSetup {
-        Verifier target;
-        IVerifier.AttestationPayload firstUpdate;
-        IVerifier.SchnorrSignature firstSignature;
-        IVerifier.AttestationPayload secondUpdate;
-        IVerifier.SchnorrSignature secondSignature;
-        uint256 firstCalldataCost;
-        uint256 secondCalldataCost;
-    }
-
-    function _calldataCost(bytes memory data) internal pure returns (uint256 cost) {
+    function _calldataCost(bytes memory data) private pure returns (uint256 cost) {
         for (uint256 i; i < data.length; ++i) {
             cost += data[i] == 0 ? 4 : 16;
         }
     }
 
-    function _setup(Scenario memory scenario) internal returns (BenchmarkSetup memory benchmark) {
-        vm.pauseGasMetering();
-
-        benchmark.target = new Verifier(address(this));
-        _addNodes(benchmark.target, scenario.nodeCount);
-        (benchmark.firstUpdate, benchmark.firstSignature) = _buildVerifyCall(
-            benchmark.target,
-            scenario.threshold,
-            keccak256("MOLPHA_VERIFY_GAS_JOB"),
-            bytes32(uint256(1)),
-            _ms(1_700_000_001)
-        );
-        (benchmark.secondUpdate, benchmark.secondSignature) = _buildVerifyCall(
-            benchmark.target,
-            scenario.threshold,
-            keccak256("MOLPHA_VERIFY_GAS_JOB"),
-            bytes32(uint256(2)),
-            _ms(1_700_000_002)
-        );
-        benchmark.firstCalldataCost = _calldataCost(
-            abi.encodeCall(IVerifier.verify, (_attestation(benchmark.firstUpdate, benchmark.firstSignature), 0))
-        );
-        benchmark.secondCalldataCost = _calldataCost(
-            abi.encodeCall(IVerifier.verify, (_attestation(benchmark.secondUpdate, benchmark.secondSignature), 0))
-        );
-
-        vm.resumeGasMetering();
-    }
-
-    /// @dev The first call pays cold storage/account access — what a real first-in-block
-    ///      transaction costs. The second is warm, and is the number comparable across
-    ///      historical benchmark runs.
-    function _measure(BenchmarkSetup memory benchmark) private returns (uint256 cold, uint256 warm) {
-        // Undo the warming that `_setup` did, so the first call pays what production pays.
-        vm.cool(address(benchmark.target));
-
+    function _measure(string memory label, bytes memory data) private {
+        vm.cool(address(verifier));
+        vm.cool(verifier.getRegistryPointer());
         uint256 gasBefore = gasleft();
-        (bool firstVerified, uint8 firstCode) =
-            benchmark.target.verify(_attestation(benchmark.firstUpdate, benchmark.firstSignature), 0);
-        cold = gasBefore - gasleft();
-
-        gasBefore = gasleft();
-        (bool secondVerified, uint8 secondCode) =
-            benchmark.target.verify(_attestation(benchmark.secondUpdate, benchmark.secondSignature), 0);
-        warm = gasBefore - gasleft();
-
-        vm.pauseGasMetering();
-        assertTrue(firstVerified);
-        assertEq(firstCode, VerifyCodes.R_OK);
-        assertTrue(secondVerified);
-        assertEq(secondCode, VerifyCodes.R_OK);
-        vm.resumeGasMetering();
-    }
-
-    function _run(Scenario memory scenario) internal {
-        BenchmarkSetup memory benchmark = _setup(scenario);
-        (uint256 cold, uint256 warm) = _measure(benchmark);
-
-        vm.pauseGasMetering();
-        console2.log(
-            string.concat("nodes=", vm.toString(scenario.nodeCount), " signers=", vm.toString(scenario.threshold))
-        );
-        _logMeasurement("  cold execution=", cold, benchmark.firstCalldataCost);
-        _logMeasurement("       execution=", warm, benchmark.secondCalldataCost);
-        vm.resumeGasMetering();
-    }
-
-    function _logMeasurement(string memory label, uint256 execution, uint256 calldataCost) private view {
+        (bool ok,) = address(verifier).call(data);
+        uint256 execution = gasBefore - gasleft();
+        assertTrue(ok);
+        uint256 calldataCost = _calldataCost(data);
         console2.log(
             string.concat(
                 label,
+                ": execution=",
                 vm.toString(execution),
                 " calldata=",
                 vm.toString(calldataCost),
@@ -113,20 +39,88 @@ contract VerifierGasTest is VerifierTestBase {
         );
     }
 
-    function testGas_verifyScenarios() public {
-        Scenario[7] memory scenarios = [
-            // Scenario({nodeCount: 1, threshold: 1}),
-            Scenario({nodeCount: 8, threshold: 5}),
-            Scenario({nodeCount: 64, threshold: 1}),
-            Scenario({nodeCount: 64, threshold: 5}),
-            Scenario({nodeCount: 64, threshold: 9}),
-            Scenario({nodeCount: 64, threshold: 18}),
-            Scenario({nodeCount: 64, threshold: 32}),
-            Scenario({nodeCount: 64, threshold: 64})
-        ];
+    function _verify(uint256 nodes, uint8 required, uint64 signers, uint32 keyId, uint64 maxAge) private {
+        IVerifier.Attestation memory att = _signed(required, signers, keyId);
+        _measure(
+            string.concat(
+                "verify nodes=", vm.toString(nodes), " t=", vm.toString(required), keyId == 0 ? "" : " provider"
+            ),
+            abi.encodeCall(IVerifier.verify, (att, maxAge))
+        );
+        (bool ok,) = verifier.verify(att, maxAge);
+        assertTrue(ok);
+    }
 
-        for (uint256 i; i < scenarios.length; ++i) {
-            _run(scenarios[i]);
+    function testGas_verify() public {
+        _verify(8, 5, 0x1f, 0, 0);
+        _verify(8, 5, 0x0f, 1, 0);
+        _verify(8, 5, 0x1f, 0, 60);
+        _deploy(64);
+        _verify(64, 3, 0x7, 0, 0);
+        _verify(64, 5, 0x1f, 0, 0);
+        _verify(64, 9, 0x1ff, 0, 0);
+        _verify(64, 18, 0x3ffff, 0, 0);
+        _verify(64, 18, 0x1ffff, 1, 0);
+        _verify(64, 64, type(uint64).max, 0, 0);
+    }
+
+    /// @dev The signer signs with every live node it can, so these are upper bounds for the size.
+    function testGas_sync() public {
+        _sync(8);
+        _sync(63);
+    }
+
+    function _sync(uint256 nodes) private {
+        _deploy(nodes);
+        string memory label = string.concat("sync nodes=", vm.toString(nodes));
+        _replay(string.concat(label, " add node"), 0);
+        _replay(string.concat(label, " minSignatures"), 1);
+        _replay(string.concat(label, " add provider"), 2);
+        _replay(string.concat(label, " revoke provider"), 3);
+    }
+
+    /// @dev Lets the signer make its batch, takes the calldata of the sync, and measures it again from
+    ///      the state before.
+    function _replay(string memory label, uint256 change) private {
+        uint256 snapshot = vm.snapshotState();
+        vm.startStateDiffRecording();
+        _change(change);
+        bytes memory data = _syncCalldata();
+        vm.revertToState(snapshot);
+        _measure(label, data);
+        vm.revertToState(snapshot);
+        _change(change);
+    }
+
+    function _change(uint256 change) private {
+        if (change == 0) signer.addNode();
+        else if (change == 1) signer.setMinSignatures(4);
+        else if (change == 2) signer.addProvider(7);
+        else signer.revokeProviderKey(2);
+    }
+
+    function _syncCalldata() private returns (bytes memory) {
+        VmAccess[] memory accesses = _accesses();
+        for (uint256 i; i < accesses.length; ++i) {
+            if (accesses[i].account != address(verifier) || accesses[i].data.length < 4) continue;
+            bytes4 selector = bytes4(accesses[i].data);
+            if (selector == verifier.syncNodes.selector || selector == verifier.syncProviders.selector) {
+                return accesses[i].data;
+            }
+        }
+        revert("no sync");
+    }
+
+    struct VmAccess {
+        address account;
+        bytes data;
+    }
+
+    function _accesses() private returns (VmAccess[] memory out) {
+        Vm.AccountAccess[] memory all = vm.stopAndReturnStateDiff();
+        out = new VmAccess[](all.length);
+        for (uint256 i; i < all.length; ++i) {
+            out[i] = VmAccess(all[i].account, all[i].data);
         }
     }
 }

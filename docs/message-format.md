@@ -17,7 +17,8 @@ struct AttestationPayload {
 struct SchnorrSignature {
     bytes32 signature;
     address commitment;
-    uint256 signersBitmap;
+    uint64 nodeBitmap;
+    uint32 providerKeyId;
 }
 ```
 
@@ -30,8 +31,8 @@ decimal strings or variable-length byte arrays.
 | Field | Type | Description |
 | --- | --- | --- |
 | `sourceId` | `bytes32` | Canonical identifier for the data source. |
-| `registryVersion` | `uint32` | Immutable registry snapshot used for public-key lookup. |
-| `signaturesRequired` | `uint8` | Minimum number of signers required for this update. |
+| `registryVersion` | `uint32` | Registry version whose node keys the signature is checked with. |
+| `signaturesRequired` | `uint8` | Number of signers the round needs, provider included. Not below the registry version's own minimum. |
 | `value` | `bytes32` | Application-defined value committed by the oracle nodes. |
 | `timestamp` | `uint64` | Gateway-assigned round time in unix **milliseconds**. Off-chain committee selection reads only its 1-second window, `timestamp / 1000`; `maxAge` and registry activation compare `timestamp / 1000` with `block.timestamp`, in seconds. |
 
@@ -39,34 +40,24 @@ decimal strings or variable-length byte arrays.
 round ids, decimals, status flags, or multi-word payloads should define their own
 canonical encoding and hash it into this `bytes32` value.
 
-## Signer bitmap
+## Signers
 
-`signersBitmap` identifies the signers whose keys were included in the aggregate
-signature.
+`nodeBitmap` names the nodes whose keys are in the aggregate signature: bit `i` is node slot `i` of
+`registryVersion`, for the slots 0 to 63. `providerKeyId` names the data provider's key that signed
+too, or is 0 when none did.
 
-- Key slots are zero-based.
-- Bitmap positions are zero-based.
-- Key slot `i` maps to bit `i`.
-- At most 256 slots can exist in a registry snapshot, so the bitmap fits
-  in one `uint256`.
-- Bits `0..63` are node slots. Bits `64..255` are provider slots: provider slot
-  `p` is bit `64 + p`. Provider slot 0 (bit 64) is reserved for the Molpha
-  signer, so registered providers take slots `1..191`.
-- Every set bit counts toward `signaturesRequired`, a provider bit as one signer
-  like a node bit. A provider round therefore carries `signaturesRequired - 1`
-  nodes and the provider; the signed `signaturesRequired` is the same as for a
-  committee round.
-- At most one provider bit may be set (`R_BAD_QUORUM`). This is checked before
-  the threshold: a bitmap with two provider bits is `R_BAD_QUORUM` whatever
-  `signaturesRequired` is.
-- A bit on a hole (a removed key's empty slot) or past the last slot is invalid
-  (`R_BAD_QUORUM`), even if the aggregate signature would otherwise verify. Any
-  other set of at least `signaturesRequired` live slots is valid: the verifier
-  does not check which nodes the round was assigned to, nor which provider a
-  source names. A consumer that needs one provider checks it with
-  `MolphaLib.verifyProvenance(verifier, att, maxAge, providerId)`, which returns
-  `L_PROVIDER_ABSENT` (`0xF4`) when the provider bit is missing or names a key
-  registered under another id at the attestation's registry version.
+- The provider counts toward `signaturesRequired` as one signer, like a node. A provider round
+  carries `signaturesRequired - 1` nodes and the provider; the signed `signaturesRequired` is the
+  same as for a round without one.
+- At least one node must sign.
+- A bit on an empty slot is `R_BAD_QUORUM`, even if the signature would otherwise verify. Any other
+  set of enough live nodes is valid: the verifier does not check which nodes the round was assigned
+  to.
+- Provider key ids are global and never reused. They are not part of a registry version. A key signs
+  for timestamps inside its own active time; an unknown or inactive one is `R_BAD_QUORUM`.
+- `verify` does not know which provider a source names. A consumer that needs one checks it with
+  `MolphaLib.verifyProvenance(verifier, att, maxAge, providerId)`, which returns `L_PROVIDER_ABSENT`
+  (`0xF4`) when no provider signed or another one did.
 
 Example:
 
@@ -84,7 +75,7 @@ For nodes `0`, `1`, and `7`, the bitmap is:
 ```
 
 A node keeps its slot for as long as it is registered: removing a node leaves a
-hole and no other node moves, and a later node takes the lowest hole. A slot is
+hole and no other node moves, and a later node may take it. A slot is
 still scoped to the registry version, because a hole can be reused by a different
 node in a later version, so consumers and signers must not reuse a slot from one
 registry version with another.
@@ -106,20 +97,21 @@ The aggregate Schnorr signature signs this digest:
 
 ```text
 message = keccak256(
-  keccak256("MOLPHA_MESSAGE_V1") ||
+  keccak256("MOLPHA_MESSAGE_V2") ||
   value ||                        // bytes32
   sourceId ||                     // bytes32
   registryVersion ||              // uint32
   signaturesRequired ||           // uint8
-  timestamp ||           // uint64, unix milliseconds
-  signersBitmap                   // uint256
+  timestamp ||                    // uint64, unix milliseconds
+  nodeBitmap ||                   // uint64
+  providerKeyId                   // uint32
 )
 ```
 
-The preimage is 141 bytes.
+The preimage is 121 bytes.
 
-The `signersBitmap` is part of the signed message. Changing the signer coalition
-after signing changes the digest and must invalidate the signature.
+The signers are part of the message. Changing them after signing changes the digest
+and invalidates the signature.
 
 The Schnorr challenge inside `LibSchnorr` is:
 
@@ -133,68 +125,37 @@ challenge = keccak256(
 ```
 
 The aggregate public key is the plain elliptic-curve sum of the public keys for
-the signer indices present in `signersBitmap`, provider bits included, processed
-in ascending slot order.
+the nodes in `nodeBitmap` and of the provider key, if one is named.
 
-## Registration proof of possession
-
-Node registration uses the same Schnorr proof shape without a bitmap:
-
-```solidity
-struct SchnorrProof {
-    bytes32 signature;
-    address commitment;
-}
-```
-
-The proof signs:
-
-```text
-popMessage = keccak256(
-  keccak256("MOLPHA_VERIFIER_V1") ||
-  verifierAddress ||
-  compressedPubKey
-)
-```
-
-`compressedPubKey` is the compressed secp256k1 public key submitted to
-`addNode(...)`. Binding the proof to `verifierAddress` prevents replaying a proof
-of possession from one verifier deployment into another.
-
-Provider registration (`addProvider(slot, compressedPubKey, pop, id)`) signs the
-same construction over its own domain, so a node's proof never registers a
-provider and a provider's never registers a node:
-
-```text
-providerPopMessage = keccak256(
-  keccak256("MOLPHA_PROVIDER_POP_V1") ||
-  verifierAddress ||
-  compressedPubKey
-)
-```
+A plain sum is safe only because every key in it has proved possession: otherwise a key could be
+chosen to cancel the others. Solana checks that proof when it registers a key, and a mirror takes
+keys from Solana's registry only.
 
 ## Verification outcomes
 
 `verify(...)` returns `true` only when the aggregate Schnorr signature is valid
 for the selected signer coalition and the exact signed message.
 
-All other outcomes return `false`, including:
+All other outcomes return `false` and a code:
 
-- Unknown `registryVersion`
-- Empty registry snapshot
-- `signaturesRequired == 0`
-- Empty `signersBitmap`
-- More than one set bit in `64..255` (two provider bits)
-- Fewer set bits than `signaturesRequired`
-- A set bit on a hole or past the last slot
-- Zero signature or zero commitment
-- Signature scalar outside the secp256k1 scalar field
-- Aggregate public key at infinity
-- Incorrect Schnorr signature for the signed message
+| Outcome | Code |
+| --- | --- |
+| `signaturesRequired == 0`, an empty `nodeBitmap`, or fewer signers than `signaturesRequired` | `R_MALFORMED` (3) |
+| A zero commitment, or a signature scalar that is 0 or not below the group order | `R_MALFORMED` (3) |
+| With `maxAge > 0`: a timestamp in the future | `R_MALFORMED` (3) |
+| With `maxAge > 0`: a timestamp older than that | `R_STALE` (10) |
+| A `registryVersion` this mirror does not hold | `R_BAD_REGISTRY_VERSION` (2) |
+| A timestamp before the version was published | `R_NOT_YET_ACTIVE` (4) |
+| A timestamp more than 600 seconds after its successor was published | `R_VERSION_EXPIRED` (5) |
+| `signaturesRequired` below the version's minimum, a bit without a live node, or an unknown or inactive provider key | `R_BAD_QUORUM` (7) |
+| Signers whose keys cancel out | `R_BAD_AGGREGATE` (8) |
+| Anything else about the signature | `R_BAD_SIGNATURE` (9) |
+
+Codes 1 and 6 are reserved.
 
 ## Consumer responsibilities
 
-The message format authenticates that enough selected Molpha nodes signed the
+The message format authenticates that enough Molpha nodes signed the
 specified fields. It does not define application semantics for those fields.
 
 Consumers are responsible for:
@@ -221,8 +182,6 @@ function verify(Attestation calldata attestation, uint64 maxAge)
     external view returns (bool success, uint8 code);
 ```
 
-The rename and the wrapper are container-level only. Field order, the message preimage, the
-and the proof-of-possession digest are all unchanged, so signatures produced by the
-Cairo, Rust, and node signers keep verifying without modification. Both members are static structs,
+Both members are static structs,
 so `Attestation` encodes inline in the calldata head — byte-identical to passing the two members as
 separate parameters.
