@@ -8,20 +8,17 @@ import {VerifierTestBase} from "../shared/VerifierTestBase.sol";
 import {MolphaLibHarness} from "./MolphaLibHarness.sol";
 
 /// @notice `MolphaLib.verifyProvenance` against the real `Verifier`: the verifier's own checks run
-///         first, then the library looks for a set provider bit whose key is registered under the id.
+///         first, then the library looks up whose key the attestation names.
 contract MolphaLibProvenanceTest is VerifierTestBase {
-    bytes32 internal constant SOURCE = keccak256("MOLPHA_PROVENANCE_SOURCE");
-    bytes32 internal constant VALUE = bytes32(uint256(777));
+    uint32 internal constant ID_A = 100;
+    uint32 internal constant ID_B = 200;
+    uint32 internal constant ID_MOLPHA = 0;
 
-    uint32 internal constant ID_A = 100; // slot 1
-    uint32 internal constant ID_B = 200; // slot 2
-    uint32 internal constant ID_ZERO = 0; // slot 3
+    uint64 internal constant NODES = 0x3f; // six nodes
+    uint32 internal constant KEY_MOLPHA = 1;
 
-    uint256 internal constant NODES = 0x3f; // six nodes
-    uint256 internal constant BIT_A = uint256(1) << 65;
-    uint256 internal constant BIT_B = uint256(1) << 66;
-    uint256 internal constant BIT_ZERO = uint256(1) << 67;
-
+    uint32 internal keyA;
+    uint32 internal keyB;
     MolphaLibHarness internal harness;
     IVerifier internal v;
 
@@ -29,15 +26,12 @@ contract MolphaLibProvenanceTest is VerifierTestBase {
         super.setUp();
         harness = new MolphaLibHarness();
         v = IVerifier(address(verifier));
-
-        _addNodes(verifier, 6);
-        _appendProvider(verifier, 1, ID_A);
-        _appendProvider(verifier, 2, ID_B);
-        _appendProvider(verifier, 3, ID_ZERO);
+        keyA = signer.addProvider(ID_A);
+        keyB = signer.addProvider(ID_B);
     }
 
-    function _signed(uint256 bitmap) internal view returns (IVerifier.Attestation memory) {
-        return _signedWithBitmap(verifier, 6, bitmap, SOURCE, VALUE, _ms(block.timestamp));
+    function _signed(uint64 nodes, uint32 keyId) internal view returns (IVerifier.Attestation memory) {
+        return _signed(6, nodes, keyId);
     }
 
     function _provenance(IVerifier.Attestation memory att, uint32 id) internal view returns (bool ok, uint8 code) {
@@ -58,18 +52,18 @@ contract MolphaLibProvenanceTest is VerifierTestBase {
     // ---------------------------------------------------------------------
 
     function test_namedProviderSigned_isOk() public view {
-        IVerifier.Attestation memory att = _signed(NODES | BIT_A);
+        IVerifier.Attestation memory att = _signed(NODES, keyA);
         _assertProvenance(att, ID_A, true, VerifyCodes.R_OK);
     }
 
     function test_otherProviderId_isAbsent() public view {
-        IVerifier.Attestation memory att = _signed(NODES | BIT_A);
+        IVerifier.Attestation memory att = _signed(NODES, keyA);
         _assertProvenance(att, ID_B, false, MolphaLib.L_PROVIDER_ABSENT);
         _assertProvenance(att, 12345, false, MolphaLib.L_PROVIDER_ABSENT);
     }
 
     function test_committeeOnlyAttestation_isAbsentForEveryId() public view {
-        IVerifier.Attestation memory att = _signed(NODES);
+        IVerifier.Attestation memory att = _signed(NODES, 0);
         // The attestation itself is good.
         (bool ok, uint8 code) = v.verify(att, 0);
         assertTrue(ok);
@@ -77,35 +71,20 @@ contract MolphaLibProvenanceTest is VerifierTestBase {
 
         _assertProvenance(att, ID_A, false, MolphaLib.L_PROVIDER_ABSENT);
         _assertProvenance(att, ID_B, false, MolphaLib.L_PROVIDER_ABSENT);
-        // Id 0 is an ordinary id, not what "no provider" looks like.
-        _assertProvenance(att, ID_ZERO, false, MolphaLib.L_PROVIDER_ABSENT);
+        // Id 0 is the Molpha signer, not what "no provider" looks like.
+        _assertProvenance(att, ID_MOLPHA, false, MolphaLib.L_PROVIDER_ABSENT);
     }
 
-    function test_providerWithIdZero_isMatchedByZeroOnly() public view {
-        IVerifier.Attestation memory att = _signed(NODES | BIT_ZERO);
-        _assertProvenance(att, ID_ZERO, true, VerifyCodes.R_OK);
+    function test_theMolphaSigner_isMatchedByZeroOnly() public view {
+        IVerifier.Attestation memory att = _signed(NODES, KEY_MOLPHA);
+        _assertProvenance(att, ID_MOLPHA, true, VerifyCodes.R_OK);
         _assertProvenance(att, ID_A, false, MolphaLib.L_PROVIDER_ABSENT);
-    }
-
-    /// @dev The verifier refuses two provider bits, and its code passes through for every id.
-    function test_severalProviderBits_areTheVerifiersBadQuorum() public view {
-        IVerifier.Attestation memory att = _signed(NODES | BIT_A | BIT_B);
-        _assertProvenance(att, ID_A, false, VerifyCodes.R_BAD_QUORUM);
-        _assertProvenance(att, ID_B, false, VerifyCodes.R_BAD_QUORUM);
-        _assertProvenance(att, ID_ZERO, false, VerifyCodes.R_BAD_QUORUM);
     }
 
     /// @dev A provider round as the gateway produces it: `t - 1` nodes plus the provider.
     function test_providerRound_tMinusOneNodesPlusTheProvider_isOk() public view {
-        IVerifier.Attestation memory att = _signed(0x1f | BIT_B);
+        IVerifier.Attestation memory att = _signed(0x1f, keyB);
         _assertProvenance(att, ID_B, true, VerifyCodes.R_OK);
-        _assertProvenance(att, ID_A, false, MolphaLib.L_PROVIDER_ABSENT);
-    }
-
-    function test_highestProviderSlot_isFound() public {
-        _appendProvider(verifier, 191, 9191);
-        IVerifier.Attestation memory att = _signed(NODES | (uint256(1) << 255));
-        _assertProvenance(att, 9191, true, VerifyCodes.R_OK);
         _assertProvenance(att, ID_A, false, MolphaLib.L_PROVIDER_ABSENT);
     }
 
@@ -113,33 +92,29 @@ contract MolphaLibProvenanceTest is VerifierTestBase {
     // the verifier's own codes pass through
     // ---------------------------------------------------------------------
 
-    function test_aProviderBitNeverRescuesARejectedAttestation() public view {
-        // Provider bit alone against a threshold of two: one signer, whoever signed.
-        IVerifier.Attestation memory alone = _signedWithBitmap(verifier, 2, BIT_A, SOURCE, VALUE, _ms(block.timestamp));
-        _assertProvenance(alone, ID_A, false, VerifyCodes.R_MALFORMED);
+    function test_aProviderNeverRescuesARejectedAttestation() public view {
+        // The provider alone: no node signed.
+        _assertProvenance(_signed(1, 0, keyA), ID_A, false, VerifyCodes.R_MALFORMED);
 
         // Four nodes and the provider are five signers against a threshold of six.
-        IVerifier.Attestation memory short = _signed(0x0f | BIT_A);
-        _assertProvenance(short, ID_A, false, VerifyCodes.R_MALFORMED);
+        _assertProvenance(_signed(0x0f, keyA), ID_A, false, VerifyCodes.R_MALFORMED);
 
-        // A tampered value fails the signature, provider bit or not.
-        IVerifier.Attestation memory tampered = _signed(NODES | BIT_A);
+        // A tampered value fails the signature, provider or not.
+        IVerifier.Attestation memory tampered = _signed(NODES, keyA);
         tampered.payload.value = bytes32(uint256(VALUE) + 1);
         _assertProvenance(tampered, ID_A, false, VerifyCodes.R_BAD_SIGNATURE);
 
-        // A provider bit on an empty slot names no key.
-        IVerifier.Attestation memory empty = _signed(NODES | BIT_A);
-        empty.signature.signersBitmap = NODES | (uint256(1) << 100);
-        _assertProvenance(empty, ID_A, false, VerifyCodes.R_BAD_QUORUM);
+        // A key id nobody holds.
+        _assertProvenance(_unknownKey(), ID_A, false, VerifyCodes.R_BAD_QUORUM);
 
         // An unknown registry version.
-        IVerifier.Attestation memory badVersion = _signed(NODES | BIT_A);
+        IVerifier.Attestation memory badVersion = _signed(NODES, keyA);
         badVersion.payload.registryVersion = 9999;
         _assertProvenance(badVersion, ID_A, false, VerifyCodes.R_BAD_REGISTRY_VERSION);
     }
 
     function test_maxAgeIsForwardedToTheVerifier() public {
-        IVerifier.Attestation memory att = _signed(NODES | BIT_A);
+        IVerifier.Attestation memory att = _signed(NODES, keyA);
         vm.warp(block.timestamp + 100);
 
         (bool ok, uint8 code) = harness.verifyProvenance(v, att, 50, ID_A);
@@ -161,17 +136,17 @@ contract MolphaLibProvenanceTest is VerifierTestBase {
     }
 
     function test_requireProvenance_passesForTheNamedProvider() public view {
-        harness.requireProvenance(v, _signed(0x1f | BIT_A), _policy(6), ID_A);
+        harness.requireProvenance(v, _signed(0x1f, keyA), _policy(6), ID_A);
     }
 
     function test_requireProvenance_revertsProviderAbsentForAnotherId() public {
-        IVerifier.Attestation memory att = _signed(0x1f | BIT_A);
+        IVerifier.Attestation memory att = _signed(0x1f, keyA);
         vm.expectRevert(abi.encodeWithSelector(MolphaLib.ProviderAbsent.selector, ID_B));
         harness.requireProvenance(v, att, _policy(6), ID_B);
     }
 
     function test_requireProvenance_revertsProviderAbsentForACommitteeRound() public {
-        IVerifier.Attestation memory att = _signed(NODES);
+        IVerifier.Attestation memory att = _signed(NODES, 0);
         vm.expectRevert(abi.encodeWithSelector(MolphaLib.ProviderAbsent.selector, ID_A));
         harness.requireProvenance(v, att, _policy(6), ID_A);
     }
@@ -179,7 +154,7 @@ contract MolphaLibProvenanceTest is VerifierTestBase {
     /// @dev The policy is checked first: a provider round on the wrong source never reaches the
     ///      provider check.
     function test_requireProvenance_policyComesFirst() public {
-        IVerifier.Attestation memory att = _signed(0x1f | BIT_A);
+        IVerifier.Attestation memory att = _signed(0x1f, keyA);
         MolphaLib.Policy memory p = _policy(6);
         p.sourceId = bytes32(uint256(SOURCE) + 1);
         vm.expectRevert(abi.encodeWithSelector(MolphaLib.WrongSource.selector, p.sourceId, SOURCE));
@@ -187,38 +162,36 @@ contract MolphaLibProvenanceTest is VerifierTestBase {
     }
 
     function test_requireProvenance_verifierFailureRevertsBeforeTheProvider() public {
-        IVerifier.Attestation memory att = _signed(NODES | BIT_A | BIT_B);
+        IVerifier.Attestation memory att = _unknownKey();
         vm.expectRevert(abi.encodeWithSelector(MolphaLib.VerifyFailed.selector, VerifyCodes.R_BAD_QUORUM));
         harness.requireProvenance(v, att, _policy(6), ID_A);
     }
 
     // ---------------------------------------------------------------------
-    // the key is read from the version the attestation names
+    // a key id never changes hands
     // ---------------------------------------------------------------------
 
-    /// @dev After removal the provider's key stays in the table of the version it signed under,
-    ///      and the id mapping outlives it, so an attestation within the grace window still names it.
-    function test_removedProvider_stillNamedByAnAttestationAtItsVersion() public {
-        IVerifier.Attestation memory att = _signed(NODES | BIT_A);
-
-        verifier.removeProvider(1);
-
+    /// @dev Revoking a key does not touch rounds from before, whose provider stays known.
+    function test_revokedKey_stillNamedByAnEarlierRound() public {
+        IVerifier.Attestation memory att = _signed(NODES, keyA);
+        vm.warp(block.timestamp + 1);
+        signer.revokeProviderKey(keyA);
         _assertProvenance(att, ID_A, true, VerifyCodes.R_OK);
+        _assertProvenance(_signed(NODES, keyA), ID_A, false, VerifyCodes.R_BAD_QUORUM);
     }
 
-    /// @dev A new key in the same slot is a different provider, and an attestation names the key of
-    ///      its own version: the replacement's id does not match an attestation the old key signed.
-    function test_replacedSlot_followsTheVersionNotTheLiveTable() public {
-        IVerifier.Attestation memory oldKey = _signed(NODES | BIT_A);
-
-        verifier.removeProvider(1);
-        _appendProviderWithSecret(verifier, 1, 300, _providerSecret(900));
-        IVerifier.Attestation memory newKey = _signed(NODES | BIT_A);
-
+    /// @dev A provider that rotates keeps its id, so the consumer changes nothing.
+    function test_rotatedKey_keepsTheProviderId() public {
+        IVerifier.Attestation memory oldKey = _signed(NODES, keyA);
+        uint32 next = signer.addProvider(ID_A);
+        assertTrue(next != keyA);
         _assertProvenance(oldKey, ID_A, true, VerifyCodes.R_OK);
-        _assertProvenance(oldKey, 300, false, MolphaLib.L_PROVIDER_ABSENT);
+        _assertProvenance(_signed(NODES, next), ID_A, true, VerifyCodes.R_OK);
+        _assertProvenance(_signed(NODES, next), ID_B, false, MolphaLib.L_PROVIDER_ABSENT);
+    }
 
-        _assertProvenance(newKey, 300, true, VerifyCodes.R_OK);
-        _assertProvenance(newKey, ID_A, false, MolphaLib.L_PROVIDER_ABSENT);
+    function _unknownKey() internal view returns (IVerifier.Attestation memory att) {
+        att = _signed(NODES, keyA);
+        att.signature.providerKeyId = 999;
     }
 }

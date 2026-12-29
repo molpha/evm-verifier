@@ -7,20 +7,13 @@ library LibSecp256k1 {
     using LibSecp256k1 for LibSecp256k1.Point;
     using LibSecp256k1 for LibSecp256k1.JacobianPoint;
 
-    error CompressedPubkeyXOutOfRange();
-    error CoordinatesOutOfRange();
-    error InvalidCompressedPubkeyLength();
-    error InvalidCompressedPubkeyPrefix();
-    error InvalidZeroParity();
     error ModExpFailed();
     error ModExpResultOutOfRange();
-    error PointNotOnCurve();
 
     uint256 private constant ADDRESS_MASK = 0x000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF;
 
     uint256 private constant _B = 7;
     uint256 private constant _P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F;
-    uint256 private constant EXPONENT = (_P + 1) >> 2;
 
     function Q() internal pure returns (uint256) {
         return 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141;
@@ -52,18 +45,6 @@ library LibSecp256k1 {
             addr := and(keccak256(self, 0x40), ADDRESS_MASK)
         }
         return addr;
-    }
-
-    /// @dev Derive `address(privKey · G)` via one `ecrecover` (registry-v2 §6.1).
-    ///      Sets `r = Gx`, `v` from `Gy` parity, `h = 0`, `s = privKey · Gx mod Q`.
-    function pubkeyAddressFromScalar(uint256 privKey) internal pure returns (address) {
-        if (privKey == 0 || privKey >= Q()) return address(0);
-        Point memory g = G();
-        bytes32 r = bytes32(g.x);
-        // Gy of secp256k1 G is even → v = 27.
-        uint8 v = uint8(27 + (g.y & 1));
-        bytes32 s = bytes32(mulmod(privKey, g.x, Q()));
-        return ecrecover(bytes32(0), v, r, s);
     }
 
     function toJacobian(Point memory self) internal pure returns (JacobianPoint memory) {
@@ -191,11 +172,6 @@ library LibSecp256k1 {
         (self.x, self.y, self.z) = addAffinePointToXYZ(self.x, self.y, self.z, p.x, p.y);
     }
 
-    /// @dev Field modulus p for the short Weierstrass curve (public for companion libraries).
-    function fieldP() internal pure returns (uint256) {
-        return _P;
-    }
-
     /// @dev Jacobian point doubling (a = 0), dbl-2009-l; mutates `self` in place.
     function jacobianDouble(JacobianPoint memory self) internal pure {
         (self.x, self.y, self.z) = jacobianDoubleXYZ(self.x, self.y, self.z);
@@ -223,41 +199,6 @@ library LibSecp256k1 {
             }
         }
         return r.toAffine();
-    }
-
-    function decompress(bytes memory comp) internal view returns (Point memory point) {
-        if (comp.length != 33) revert InvalidCompressedPubkeyLength();
-        uint8 prefix = uint8(comp[0]);
-        if (prefix != 0x02 && prefix != 0x03) revert InvalidCompressedPubkeyPrefix();
-
-        uint256 x;
-        assembly ("memory-safe") {
-            x := mload(add(comp, 0x21))
-        }
-        if (x >= _P) revert CompressedPubkeyXOutOfRange();
-
-        // y² = x³ + 7 (mod P)
-        uint256 rhs = addmod(mulmod(mulmod(x, x, _P), x, _P), _B, _P);
-        if (rhs == 0 && prefix != 0x02) revert InvalidZeroParity();
-
-        uint256 y = _modExp(rhs, EXPONENT, _P);
-        // `_modExp` yields a square root only when `rhs` is a quadratic residue; otherwise the
-        // candidate squares to -rhs and no curve point carries this x-coordinate.
-        if (mulmod(y, y, _P) != rhs) revert PointNotOnCurve();
-        if ((y & 1) != (prefix & 1)) y = _P - y;
-
-        point = Point(x, y);
-    }
-
-    /// @notice Compress affine point into 33-byte form (0x02/0x03 + X)
-    function compress(Point memory p) internal pure returns (bytes memory comp) {
-        if (p.x >= _P || p.y >= _P) revert CoordinatesOutOfRange();
-        uint256 lhs = mulmod(p.y, p.y, _P);
-        uint256 rhs = addmod(mulmod(mulmod(p.x, p.x, _P), p.x, _P), _B, _P);
-        if (lhs != rhs) revert PointNotOnCurve();
-
-        bytes1 prefix = (p.y & 1 == 0) ? bytes1(0x02) : bytes1(0x03);
-        comp = abi.encodePacked(prefix, bytes32(p.x));
     }
 
     function _modExp(uint256 base, uint256 exp, uint256 mod) private view returns (uint256 result) {

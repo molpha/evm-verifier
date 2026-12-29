@@ -24,7 +24,7 @@ contract MockVerifierTest is Test {
                 timestamp: 1_700_000_000
             }),
             signature: IVerifier.SchnorrSignature({
-                signature: bytes32(uint256(1)), commitment: address(1), signersBitmap: 31
+                signature: bytes32(uint256(1)), commitment: address(1), nodeBitmap: 31, providerKeyId: 0
             })
         });
     }

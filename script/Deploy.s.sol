@@ -3,7 +3,9 @@ pragma solidity ^0.8.31;
 
 import {Script, console2} from "forge-std/Script.sol";
 import {Verifier} from "../src/Verifier.sol";
+import {IRegistryMirror} from "../src/interfaces/IRegistryMirror.sol";
 import {DeployConstants} from "./libs/DeployConstants.sol";
+import {MirrorState} from "./libs/MirrorState.sol";
 
 error Create2AddressMismatch();
 
@@ -44,43 +46,43 @@ contract Deploy is Script {
         return DeployConstants.VERIFIER_SALT;
     }
 
-    function _predictVerifierAddress(address protocolAdmin, bytes32 salt)
-        private
-        pure
-        returns (address predicted, bytes32 initCodeHash)
-    {
-        bytes memory constructorArgs = abi.encode(protocolAdmin);
-        initCodeHash = hashInitCode(type(Verifier).creationCode, constructorArgs);
-        // Foundry routes `new Contract{salt:}` through Arachnid's deterministic deployment proxy.
-        predicted = vm.computeCreate2Address(salt, initCodeHash, CREATE2_FACTORY);
-    }
-
+    /// @notice Deploys the verifier as a mirror of the state in `MIRROR_STATE` (default
+    ///         `mirror-state.json`), written by `scripts/mirror-state.mjs`.
     function run() external returns (Verifier verifier) {
+        string memory state = vm.readFile(vm.envOr("MIRROR_STATE", string("mirror-state.json")));
+        (
+            IRegistryMirror.MirrorConfig memory config,
+            IRegistryMirror.InitialRegistry memory registry,
+            bytes[] memory entries
+        ) = MirrorState.read(state);
+        // Checked on a local copy first, so a state file that is not Solana's is never deployed.
+        MirrorState.requireSolanaRoots(state, new Verifier(config, registry, entries));
         _initAddressesFile();
 
         uint256 deployerPrivateKey = vm.envUint("PRIVATE_KEY");
         address deployer = vm.addr(deployerPrivateKey);
         bytes32 salt = _salt();
 
-        (address predicted, bytes32 initCodeHash) = _predictVerifierAddress(DeployConstants.PROTOCOL_ADMIN, salt);
+        // Foundry routes `new Contract{salt:}` through Arachnid's deterministic deployment proxy.
+        bytes32 initCodeHash = hashInitCode(type(Verifier).creationCode, abi.encode(config, registry, entries));
+        address predicted = vm.computeCreate2Address(salt, initCodeHash, CREATE2_FACTORY);
 
         console2.log("Deployer:", deployer);
-        console2.log("Protocol admin:", DeployConstants.PROTOCOL_ADMIN);
+        console2.log("Registry version:", uint256(registry.version));
+        console2.log("Provider log entries:", entries.length);
         console2.log("Salt:", vm.toString(salt));
         console2.log("Init code hash:", vm.toString(initCodeHash));
         console2.log("Predicted Verifier:", predicted);
 
-        address deployed = predicted;
         if (predicted.code.length == 0) {
             vm.startBroadcast(deployerPrivateKey);
-            verifier = new Verifier{salt: salt}(DeployConstants.PROTOCOL_ADMIN);
+            verifier = new Verifier{salt: salt}(config, registry, entries);
             vm.stopBroadcast();
-            deployed = address(verifier);
-            if (deployed != predicted) revert Create2AddressMismatch();
-            console2.log("Deployed Verifier:", deployed);
+            if (address(verifier) != predicted) revert Create2AddressMismatch();
+            console2.log("Deployed Verifier:", predicted);
         } else {
             console2.log("Verifier already deployed at predicted address");
-            verifier = Verifier(deployed);
+            verifier = Verifier(predicted);
         }
 
         string memory deploymentMeta = "deployment";
@@ -92,7 +94,6 @@ contract Deploy is Script {
         vm.writeJson(vm.serializeAddress(deploymentMeta, "predictedAddress", predicted), _addresses, ".deployment");
         vm.writeJson(vm.serializeUint(deploymentMeta, "chainId", block.chainid), _addresses, ".deployment");
 
-        vm.writeJson(vm.serializeAddress("", type(Verifier).name, deployed), _addresses, ".addresses");
-        vm.writeJson(vm.serializeAddress("", "ProtocolAdmin", verifier.owner()), _addresses, ".addresses");
+        vm.writeJson(vm.serializeAddress("", type(Verifier).name, predicted), _addresses, ".addresses");
     }
 }

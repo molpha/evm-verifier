@@ -2,207 +2,170 @@
 pragma solidity ^0.8.31;
 
 import {Test} from "forge-std/Test.sol";
-import {Vm} from "forge-std/Vm.sol";
 import {stdJson} from "forge-std/StdJson.sol";
-import {SSTORE2} from "solady/utils/SSTORE2.sol";
 
 import {Verifier} from "../../src/Verifier.sol";
 import {IVerifier} from "../../src/interfaces/IVerifier.sol";
+import {IRegistryMirror} from "../../src/interfaces/IRegistryMirror.sol";
 import {MolphaLib} from "../../src/consumer/MolphaLib.sol";
 import {VerifyCodes} from "../../src/libs/VerifyCodes.sol";
 import {LibSecp256k1} from "../../src/libs/LibSecp256k1.sol";
-import {PubkeyBlobLib} from "../../src/libs/PubkeyBlobLib.sol";
-import {MolphaSigLib} from "../../src/test-utils/MolphaSigLib.sol";
+import {ProviderRecordLib} from "../../src/libs/ProviderRecordLib.sol";
 import {MolphaLibHarness} from "../consumer/MolphaLibHarness.sol";
 
 /// @title ProviderVectorsTest
-/// @notice The EVM verifier against the Rust verifier's provider vectors
-///         (`molpha-verifier/tests/fixtures/provider_bits.vectors`, converted to
-///         `test/fixtures/provider_bits.json` by `scripts/convert-provider-vectors.mjs`).
-/// @dev The vectors' signatures are used verbatim, never re-signed here. The registries are built
-///      through the real `addNode` / `addProvider` / `removeProvider` path, and every stored key is
-///      compared with the vectors' records before any case runs.
+/// @notice `verify` and `MolphaLib.verifyProvenance` against the Rust verifier's vectors
+///         (`molpha-verifier/tests/fixtures/provider_keys.vectors`, converted by
+///         `scripts/convert-vectors.mjs`). The signatures are used verbatim.
+/// @dev Each registry of the vectors becomes a mirror at that version, with the provider keys put in
+///      by log entries. The key with the large id is written to storage: a log cannot skip to it.
 ///
-///      The vectors name the registries v12 (`base`), v13 (`ejected`) and v14 (`reused`); their
-///      signed messages commit to those numbers. The 12 nodes take v1..v12, and `base` has both of
-///      its providers at v12, while the EVM publishes one version per provider change. So before
-///      each of those two adds the test rewinds the version counter to 11 with `vm.store` (entry v11
-///      made a copy of v12), and both are published as v12 over the 12-node table. The ejection and
-///      the reuse then land on v13 and v14 by the ordinary path. `registryEntries` is storage slot 0 and
-///      `registryVersionCount` slot 3; `_rewindTo` checks both through the public getters. The
-///      provider records themselves are written only by `addProvider` / `removeProvider`.
-///
-///      Outcome names map as on every chain: `InsufficientSigners` -> `R_MALFORMED`,
-///      `InvalidSignersBitmap` -> `R_BAD_QUORUM`, `InvalidAggregateSignature` -> `R_BAD_SIGNATURE`,
-///      `ProviderAbsent` -> `MolphaLib.L_PROVIDER_ABSENT`. A threshold of 0 is `R_MALFORMED` here
-///      (`InsufficientSigners` in Rust).
+///      Rust checks a signature against records it is handed; this contract also owns the registry.
+///      So two outcomes differ by design, both stricter here: a threshold below the version's minimum is
+///      `R_BAD_QUORUM`, and what the calldata alone shows to be wrong is `R_MALFORMED`.
 contract ProviderVectorsTest is Test {
     using stdJson for string;
-    using PubkeyBlobLib for bytes;
 
-    string internal constant FIXTURE_PATH = "test/fixtures/provider_bits.json";
-    /// @dev Storage slots of `Verifier.registryEntries` and `registryVersionCount`; `_rewindTo`
-    ///      checks both through the public getters before relying on them.
-    uint256 internal constant REGISTRY_ENTRIES_SLOT = 0;
-    uint256 internal constant VERSION_COUNT_SLOT = 3;
+    uint256 internal constant PROVIDER_RECORDS_SLOT = 2;
+    uint64 internal constant PUBLISHED_AT = 1_705_248_421;
 
     string internal json;
-    Verifier internal verifier;
     MolphaLibHarness internal harness;
-
-    /// @dev Registry name -> the EVM version it was built at.
-    mapping(string name => uint256 version) internal builtAt;
-    /// @dev Provider id -> the SSTORE2 pointer of its key, from `LogProviderAdded`.
-    mapping(uint32 id => address pointer) internal keyPointerOf;
+    Verifier[2] internal mirrors;
 
     function setUp() public {
-        json = vm.readFile(FIXTURE_PATH);
+        json = vm.readFile("test/fixtures/provider_keys.json");
         harness = new MolphaLibHarness();
-        verifier = new Verifier(address(this));
-
-        // Register at the vectors' time, so each version is active (and its successor within the
-        // grace window) at the attestation timestamp.
-        vm.warp(json.readUint(".timestampMs") / 1000);
-
-        // Node slot i = testSecret(i + 1); every registry shares the 12 nodes (checked below).
-        uint256 nodeCount = json.readUint(".registries.base.nodeCount");
-        for (uint256 i; i < nodeCount; ++i) {
-            _addNode(MolphaSigLib.testSecret(i + 1));
-        }
-        assertEq(verifier.getRegistryVersion(), 12);
-
-        // base: providers 7 (slot 1) and 9 (slot 2), both at v12.
-        _rewindTo(11);
-        _addProvider(1, 7);
-        _rewindTo(11);
-        _addProvider(2, 9);
-        builtAt["base"] = verifier.getRegistryVersion();
-        assertEq(builtAt["base"], 12);
-        // ejected: provider 7 removed.
-        verifier.removeProvider(1);
-        builtAt["ejected"] = verifier.getRegistryVersion();
-        // reused: provider 11 takes slot 1.
-        _addProvider(1, 11);
-        builtAt["reused"] = verifier.getRegistryVersion();
-        assertEq(builtAt["ejected"], 13);
-        assertEq(builtAt["reused"], 14);
-    }
-
-    function test_vectors_registriesMatchTheRecords() public view {
-        string[] memory names = json.readStringArray(".registryNames");
-        assertEq(names.length, 3, "registry count");
-        for (uint256 r; r < names.length; ++r) {
-            string memory key = string.concat(".registries.", names[r]);
-            bytes memory blob = SSTORE2.read(verifier.getRegistryPointer(builtAt[names[r]]));
-
-            // The vectors' table runs nodes then providers (bit 64 + p); the EVM keeps the nodes in
-            // the blob and each provider key behind its own pointer.
-            bytes32[] memory xs = json.readBytes32Array(string.concat(key, ".keyX"));
-            bytes32[] memory ys = json.readBytes32Array(string.concat(key, ".keyY"));
-            uint256 nodes = blob.getNodesLength();
-            assertEq(nodes, json.readUint(string.concat(key, ".nodeCount")), string.concat(names[r], ": node count"));
-            for (uint256 i; i < nodes; ++i) {
-                LibSecp256k1.Point memory p = blob.getNode(i);
-                assertEq(bytes32(p.x), xs[i], string.concat(names[r], ": node key x"));
-                assertEq(bytes32(p.y), ys[i], string.concat(names[r], ": node key y"));
-            }
-            for (uint256 i = nodes; i < 64 && i < xs.length; ++i) {
-                assertEq(xs[i] | ys[i], bytes32(0), string.concat(names[r], ": no node past the count"));
-            }
-
-            int256[] memory ids = json.readIntArray(string.concat(key, ".providerIds"));
-            for (uint256 slot; slot < ids.length; ++slot) {
-                (bool known, uint32 id) = verifier.providerIdAt(builtAt[names[r]], slot);
-                assertEq(known, ids[slot] >= 0, string.concat(names[r], ": provider slot occupancy"));
-                if (!known) continue;
-                assertEq(int256(uint256(id)), ids[slot], string.concat(names[r], ": provider id"));
-                bytes memory stored = SSTORE2.read(keyPointerOf[id]);
-                assertEq(
-                    stored, abi.encodePacked(xs[64 + slot], ys[64 + slot]), string.concat(names[r], ": provider key")
-                );
-            }
+        bytes[] memory entries = _entries();
+        for (uint256 i; i < 2; ++i) {
+            string memory p = string.concat(".registries[", vm.toString(i), "]");
+            mirrors[i] = new Verifier(
+                IRegistryMirror.MirrorConfig(bytes32(uint256(1)), bytes32(uint256(2)), bytes32(uint256(3)), 1),
+                IRegistryMirror.InitialRegistry({
+                    version: uint32(json.readUint(string.concat(p, ".version"))),
+                    previousRoot: bytes32(uint256(4)),
+                    publishedAt: PUBLISHED_AT,
+                    minSignatures: 3,
+                    nodeKeys: json.readBytes(string.concat(p, ".nodeKeys"))
+                }),
+                entries
+            );
+            assertEq(mirrors[i].getTotalNodes(), json.readUint(string.concat(p, ".slotCount")), "slots");
+            _injectLargeKey(mirrors[i]);
         }
     }
 
-    function test_vectors_everyCaseMatchesTheRustOutcome() public view {
-        assertEq(json.readUint(".registries.base.version"), builtAt["base"]);
-        assertEq(json.readUint(".registries.ejected.version"), builtAt["ejected"]);
-        assertEq(json.readUint(".registries.reused.version"), builtAt["reused"]);
-
-        IVerifier v = IVerifier(address(verifier));
-        string[] memory names = json.readStringArray(".caseNames");
-        assertGt(names.length, 20, "case count");
-        for (uint256 c; c < names.length; ++c) {
-            string memory key = string.concat(".cases.", names[c]);
-            IVerifier.Attestation memory att = _attestation(key);
-            uint32 providerId = uint32(json.readUint(string.concat(key, ".providerId")));
-
-            (bool ok, uint8 code) = v.verify(att, 0);
-            (bool expectOk, uint8 expectCode) = _expected(json.readString(string.concat(key, ".verify")));
-            assertEq(ok, expectOk, string.concat(names[c], ": verify ok"));
-            assertEq(code, expectCode, string.concat(names[c], ": verify code"));
-
-            (ok, code) = harness.verifyProvenance(v, att, 0, providerId);
-            (expectOk, expectCode) = _expected(json.readString(string.concat(key, ".provenance")));
-            assertEq(ok, expectOk, string.concat(names[c], ": provenance ok"));
-            assertEq(code, expectCode, string.concat(names[c], ": provenance code"));
+    function test_everyKeyIsStoredAsInTheVectors() public view {
+        for (uint256 i; i < 7; ++i) {
+            string memory p = string.concat(".keys[", vm.toString(i), "]");
+            (uint32 member, uint64 from, uint64 revoked, bytes32 x, bytes32 y) =
+                mirrors[0].getProviderKey(uint32(json.readUint(string.concat(p, ".keyId"))));
+            assertEq(member, json.readUint(string.concat(p, ".memberId")), "member");
+            assertEq(from, json.readUint(string.concat(p, ".activeFrom")), "from");
+            assertEq(revoked, json.readUint(string.concat(p, ".revokedAt")), "revoked");
+            assertEq(x, json.readBytes32(string.concat(p, ".x")), "x");
+            assertEq(y, json.readBytes32(string.concat(p, ".y")), "y");
         }
     }
 
-    function _attestation(string memory key) internal view returns (IVerifier.Attestation memory att) {
-        string memory registry = json.readString(string.concat(key, ".registry"));
+    function test_everyCase() public view {
+        uint256 cases;
+        uint256 accepted;
+        for (; vm.keyExistsJson(json, _case(cases)); ++cases) {
+            string memory p = _case(cases);
+            string memory name = json.readString(string.concat(p, ".name"));
+            Verifier mirror = mirrors[json.readUint(string.concat(p, ".registry"))];
+            IVerifier.Attestation memory att = _attestation(p, uint32(mirror.getRegistryVersion()));
+
+            uint8 expected = _expected(json.readString(string.concat(p, ".verify")), att);
+            (bool ok, uint8 code) = mirror.verify(att, 0);
+            assertEq(code, expected, name);
+            assertEq(ok, expected == VerifyCodes.R_OK, name);
+            if (ok) ++accepted;
+
+            expected = _expected(json.readString(string.concat(p, ".provenance")), att);
+            (ok, code) = harness.verifyProvenance(
+                IVerifier(address(mirror)), att, 0, uint32(json.readUint(string.concat(p, ".providerId")))
+            );
+            assertEq(code, expected, string.concat(name, ": provenance"));
+            assertEq(ok, expected == VerifyCodes.R_OK, string.concat(name, ": provenance"));
+        }
+        assertEq(cases, 43, "case count");
+        assertGt(accepted, 10, "accepted cases");
+    }
+
+    function _case(uint256 i) private pure returns (string memory) {
+        return string.concat(".cases[", vm.toString(i), "]");
+    }
+
+    function _attestation(string memory p, uint32 version) private view returns (IVerifier.Attestation memory att) {
         att.payload = IVerifier.AttestationPayload({
             value: json.readBytes32(".value"),
             sourceId: json.readBytes32(".sourceId"),
-            registryVersion: uint32(json.readUint(string.concat(".registries.", registry, ".version"))),
-            signaturesRequired: uint8(json.readUint(string.concat(key, ".required"))),
-            timestamp: uint64(json.readUint(".timestampMs"))
+            registryVersion: version,
+            signaturesRequired: uint8(json.readUint(string.concat(p, ".required"))),
+            timestamp: uint64(json.readUint(string.concat(p, ".timestamp")))
         });
         att.signature = IVerifier.SchnorrSignature({
-            signature: json.readBytes32(string.concat(key, ".s")),
-            commitment: json.readAddress(string.concat(key, ".commitment")),
-            signersBitmap: uint256(json.readBytes32(string.concat(key, ".bitmap")))
+            signature: json.readBytes32(string.concat(p, ".s")),
+            commitment: json.readAddress(string.concat(p, ".commitment")),
+            nodeBitmap: uint64(json.readUint(string.concat(p, ".nodeBitmap"))),
+            providerKeyId: uint32(json.readUint(string.concat(p, ".providerKeyId")))
         });
     }
 
-    function _expected(string memory outcome) internal pure returns (bool ok, uint8 code) {
-        bytes32 h = keccak256(bytes(outcome));
-        if (h == keccak256("ok")) return (true, VerifyCodes.R_OK);
-        if (h == keccak256("InsufficientSigners")) return (false, VerifyCodes.R_MALFORMED);
-        if (h == keccak256("InvalidSignersBitmap")) return (false, VerifyCodes.R_BAD_QUORUM);
-        if (h == keccak256("InvalidAggregateSignature")) return (false, VerifyCodes.R_BAD_SIGNATURE);
-        if (h == keccak256("ProviderAbsent")) return (false, MolphaLib.L_PROVIDER_ABSENT);
+    function _expected(string memory outcome, IVerifier.Attestation memory att) private pure returns (uint8) {
+        uint256 s = uint256(att.signature.signature);
+        if (s == 0 || s >= LibSecp256k1.Q() || att.signature.commitment == address(0) || att.signature.nodeBitmap == 0)
+        {
+            assertFalse(_same(outcome, "ok"), "Rust refuses it too");
+            return VerifyCodes.R_MALFORMED;
+        }
+        if (_same(outcome, "InsufficientSigners")) return VerifyCodes.R_MALFORMED;
+        if (att.payload.signaturesRequired < 3) return VerifyCodes.R_BAD_QUORUM;
+        if (_same(outcome, "ok")) return VerifyCodes.R_OK;
+        if (_same(outcome, "ProviderAbsent")) return MolphaLib.L_PROVIDER_ABSENT;
+        if (_same(outcome, "InvalidAggregateSignature")) return VerifyCodes.R_BAD_SIGNATURE;
+        if (
+            _same(outcome, "InvalidSignersBitmap") || _same(outcome, "UnknownProviderKey")
+                || _same(outcome, "ProviderKeyNotActive") || _same(outcome, "ProviderKeyRevoked")
+        ) return VerifyCodes.R_BAD_QUORUM;
         revert(string.concat("unmapped outcome ", outcome));
     }
 
-    /// @dev Makes the next mutation publish version `version + 1` over the current node table: the
-    ///      counter goes back to `version` and entry `version` becomes a copy of the latest entry.
-    function _rewindTo(uint256 version) internal {
-        uint256 latest = verifier.getRegistryVersion();
-        address pointer = verifier.getRegistryPointer(latest);
-        bytes32 entry = vm.load(address(verifier), keccak256(abi.encode(latest, REGISTRY_ENTRIES_SLOT)));
-        assertTrue(entry != bytes32(0), "latest entry found at the assumed storage slot");
-        assertEq(uint256(vm.load(address(verifier), bytes32(VERSION_COUNT_SLOT))), latest, "version count slot");
-        vm.store(address(verifier), keccak256(abi.encode(version, REGISTRY_ENTRIES_SLOT)), entry);
-        vm.store(address(verifier), bytes32(VERSION_COUNT_SLOT), bytes32(version));
-        assertEq(verifier.getRegistryVersion(), version, "rewound");
-        assertEq(verifier.getRegistryPointer(), pointer, "the rewound version reads the latest node table");
+    function _same(string memory a, string memory b) private pure returns (bool) {
+        return keccak256(bytes(a)) == keccak256(bytes(b));
     }
 
-    function _addNode(uint256 secret) internal {
-        bytes memory compressed = LibSecp256k1.compress(LibSecp256k1.mulAffine(LibSecp256k1.G(), secret));
-        verifier.addNode(compressed, MolphaSigLib.proofOfPossession(address(verifier), compressed, secret));
+    /// @dev Keys 1 to 6: an ADD each, then a REVOKE for those the vectors list as revoked.
+    function _entries() private view returns (bytes[] memory entries) {
+        entries = new bytes[](8);
+        uint256 revocations = 6;
+        for (uint256 i; i < 6; ++i) {
+            string memory p = string.concat(".keys[", vm.toString(i), "]");
+            uint32 keyId = uint32(json.readUint(string.concat(p, ".keyId")));
+            entries[i] = abi.encodePacked(
+                uint8(1),
+                keyId,
+                uint64(json.readUint(string.concat(p, ".activeFrom"))),
+                uint32(json.readUint(string.concat(p, ".memberId"))),
+                json.readBytes32(string.concat(p, ".x")),
+                json.readBytes32(string.concat(p, ".y"))
+            );
+            uint64 revokedAt = uint64(json.readUint(string.concat(p, ".revokedAt")));
+            if (revokedAt != 0) entries[revocations++] = abi.encodePacked(uint8(2), keyId, revokedAt);
+        }
+        assertEq(revocations, 8, "keys 2 and 6 are revoked");
     }
 
-    /// @dev Provider id = testSecret(200 + id), as in the vectors.
-    function _addProvider(uint256 slot, uint32 id) internal {
-        uint256 secret = MolphaSigLib.testSecret(200 + id);
-        bytes memory compressed = LibSecp256k1.compress(LibSecp256k1.mulAffine(LibSecp256k1.G(), secret));
-        vm.recordLogs();
-        verifier.addProvider(
-            slot, compressed, MolphaSigLib.providerProofOfPossession(address(verifier), compressed, secret), id
+    function _injectLargeKey(Verifier mirror) private {
+        uint256 record = ProviderRecordLib.store(
+            uint32(json.readUint(".keys[6].memberId")),
+            uint64(json.readUint(".keys[6].activeFrom")),
+            json.readBytes32(".keys[6].x"),
+            json.readBytes32(".keys[6].y")
         );
-        Vm.Log[] memory logs = vm.getRecordedLogs();
-        (, keyPointerOf[id]) = abi.decode(logs[logs.length - 1].data, (uint256, address));
+        uint256 keyId = json.readUint(".keys[6].keyId");
+        vm.store(address(mirror), keccak256(abi.encode(keyId, PROVIDER_RECORDS_SLOT)), bytes32(record));
     }
 }

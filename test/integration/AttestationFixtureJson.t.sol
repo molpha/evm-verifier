@@ -5,7 +5,7 @@ import {Test} from "forge-std/Test.sol";
 import {stdJson} from "forge-std/StdJson.sol";
 
 import {IVerifier} from "../../src/interfaces/IVerifier.sol";
-import {LibSecp256k1} from "../../src/libs/LibSecp256k1.sol";
+import {IRegistryMirror} from "../../src/interfaces/IRegistryMirror.sol";
 import {MolphaLib} from "../../src/consumer/MolphaLib.sol";
 import {MolphaSigLib} from "../../src/test-utils/MolphaSigLib.sol";
 import {Verifier} from "../../src/Verifier.sol";
@@ -14,8 +14,7 @@ import {MolphaLibHarness} from "../consumer/MolphaLibHarness.sol";
 /// @title AttestationFixtureJsonTest
 /// @dev Cross-VM parity vector for the consumer SDK. `messageHash` and `replayKey` are the anchors
 ///      the Cairo and Rust verifiers must reproduce for identical inputs. The attestations are
-///      taken verbatim from the fixture and never re-signed here; only the PoP proofs needed by
-///      `addNode` are derived on the fly.
+///      taken verbatim from the fixture and never re-signed here.
 ///
 ///      Regenerate with `forge script script/GenerateAttestationFixture.s.sol` — and only when the
 ///      wire format changes on purpose. A failure here means the format moved.
@@ -32,18 +31,20 @@ contract AttestationFixtureJsonTest is Test {
         json = vm.readFile(FIXTURE);
         harness = new MolphaLibHarness();
 
-        uint256 nodeCount = json.readUint(".registeredNodeCount");
         // The payload carries unix milliseconds; the chain clock is in seconds.
-        vm.warp(json.readUint(".cases[0].attestation.payload.timestamp") / 1000);
-
-        verifier = new Verifier(address(this));
-        string memory keys = vm.readFile(json.readString(".keysFrom"));
-        for (uint256 i; i < nodeCount; ++i) {
-            uint256 sk = keys.readUint(string.concat(".secretKeys[", vm.toString(i), "]"));
-            bytes memory compressed = LibSecp256k1.compress(LibSecp256k1.mulAffine(LibSecp256k1.G(), sk));
-            verifier.addNode(compressed, MolphaSigLib.proofOfPossession(address(verifier), compressed, sk));
-        }
-        assertEq(verifier.getRegistryVersion(), json.readUint(".registryVersion"), "registryVersion");
+        uint64 publishedAt = uint64(json.readUint(".registry.publishedAt"));
+        vm.warp(publishedAt);
+        verifier = new Verifier(
+            IRegistryMirror.MirrorConfig(bytes32(uint256(1)), bytes32(uint256(2)), bytes32(uint256(3)), 1),
+            IRegistryMirror.InitialRegistry({
+                version: uint32(json.readUint(".registry.version")),
+                previousRoot: bytes32(uint256(4)),
+                publishedAt: publishedAt,
+                minSignatures: uint8(json.readUint(".registry.minSignatures")),
+                nodeKeys: json.readBytes(".registry.nodeKeys")
+            }),
+            json.readBytesArray(".registry.providerLog")
+        );
     }
 
     function test_kindAWordVector() public view {
@@ -86,7 +87,7 @@ contract AttestationFixtureJsonTest is Test {
         assertEq(libCode, uint8(json.readUint(string.concat(p, "expected.libCode"))), "libCode");
 
         assertEq(
-            MolphaSigLib.message(att.payload, att.signature.signersBitmap),
+            MolphaSigLib.message(att.payload, att.signature.nodeBitmap, att.signature.providerKeyId),
             json.readBytes32(string.concat(p, "expected.messageHash")),
             "messageHash parity anchor"
         );
@@ -110,7 +111,8 @@ contract AttestationFixtureJsonTest is Test {
             signature: IVerifier.SchnorrSignature({
                 signature: json.readBytes32(string.concat(p, "signature.signature")),
                 commitment: json.readAddress(string.concat(p, "signature.commitment")),
-                signersBitmap: json.readUint(string.concat(p, "signature.signersBitmap"))
+                nodeBitmap: uint64(json.readUint(string.concat(p, "signature.nodeBitmap"))),
+                providerKeyId: uint32(json.readUint(string.concat(p, "signature.providerKeyId")))
             })
         });
     }

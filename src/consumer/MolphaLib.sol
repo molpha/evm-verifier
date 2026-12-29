@@ -63,7 +63,7 @@ library MolphaLib {
     uint8 internal constant L_THRESHOLD_POLICY = 0xF1;
     uint8 internal constant L_PAYLOAD_MISMATCH = 0xF2;
     uint8 internal constant L_INVALID_POLICY = 0xF3;
-    /// @notice The attestation verified, but no provider bit names the required provider id.
+    /// @notice The attestation verified, but the required provider did not sign it.
     uint8 internal constant L_PROVIDER_ABSENT = 0xF4;
 
     error InvalidPolicy();
@@ -75,9 +75,6 @@ library MolphaLib {
     error AlreadyConsumed(bytes32 key);
     error MalformedWord(bytes32 value);
     error ProviderAbsent(uint32 providerId);
-
-    /// @dev Bits `0..63` of the signers bitmap are nodes; provider slot `p` is bit `64 + p`.
-    uint256 private constant NODE_SLOTS = 64;
 
     // ---------------------------------------------------------------------
     // Kind A — `value` is the result itself, one ABI-encoded word
@@ -142,15 +139,14 @@ library MolphaLib {
     // ---------------------------------------------------------------------
 
     /// @notice Verify the attestation, then require that provider `providerId` signed it.
-    /// @dev `verify` counts any registered provider's bit as one signer, on any source: it cannot see
-    ///      which provider a source names. This is the check that ties the bit to the provider the
-    ///      consumer expects. It runs the verifier first, so a provider bit is never read off an
-    ///      unverified signature, then reads the provider slot of the attestation's own registry
-    ///      version, so a slot reused by a later provider never answers for an older attestation.
+    /// @dev `verify` counts any registered provider's key as one signer, on any source: it cannot see
+    ///      which provider a source names. This is the check that ties the key to the provider the
+    ///      consumer expects. It runs the verifier first, so a key id is never read off an unverified
+    ///      signature.
     ///
-    ///      Pass the provider's stable id (`source.provenance.provider`), never a slot index. A set
-    ///      provider bit proves the provider signed this exact payload, not that the value is right.
-    ///      The verifier admits at most one provider bit, so it is that bit that must name `providerId`.
+    ///      Pass the provider's stable id (`source.provenance.provider`), never a key id: a provider
+    ///      that rotates its key keeps its id. Id 0 is the Molpha signer. The check proves the provider
+    ///      signed this exact payload, not that the value is right.
     ///      This applies no `Policy`: pin the source and threshold with `requireProvenance`, or with
     ///      `isValid` alongside this call.
     /// @return ok True when the attestation verifies and `providerId` signed it.
@@ -203,7 +199,7 @@ library MolphaLib {
     /// @notice Identity of one logical update: `keccak256(sourceId || timestamp)`.
     /// @dev `registryVersion` is DELIBERATELY EXCLUDED. During the registry grace window the same
     ///      `(sourceId, timestamp)` can be attested under two consecutive registry
-    ///      versions with different selection groups. Both describe the same observation, and a
+    ///      versions with different signers. Both describe the same observation, and a
     ///      consumer must treat them as one update — including it would let the second version
     ///      replay the first. Both operands are fixed-size, so the packed encoding is unambiguous.
     function replayKey(IVerifier.AttestationPayload calldata p) internal pure returns (bytes32) {
@@ -262,26 +258,17 @@ library MolphaLib {
         return 0;
     }
 
-    /// @dev True when exactly one provider bit is set and the key in that slot of the attestation's
-    ///      registry version was registered under `providerId`. Call only after `verify` succeeded.
+    /// @dev True when a provider key signed and belongs to `providerId`. Call only after `verify`
+    ///      succeeded. A key id never changes its provider, so this needs no registry version.
     function _providerSigned(IVerifier v, IVerifier.Attestation calldata att, uint32 providerId)
         private
         view
         returns (bool)
     {
-        uint256 providerBits = att.signature.signersBitmap >> NODE_SLOTS;
-        // None, or (from a verifier that does not enforce the cap) more than one: no single provider.
-        if (providerBits == 0 || providerBits & (providerBits - 1) != 0) return false;
-        // The index of the single set bit, by halving: eight steps for a 192-bit segment.
-        uint256 slot;
-        for (uint256 width = 128; width != 0; width >>= 1) {
-            if (providerBits >> width != 0) {
-                providerBits >>= width;
-                slot += width;
-            }
-        }
-        (bool known, uint32 id) = v.providerIdAt(att.payload.registryVersion, slot);
-        return known && id == providerId;
+        uint32 keyId = att.signature.providerKeyId;
+        if (keyId == 0) return false;
+        (bool known, uint32 memberId) = v.providerOf(keyId);
+        return known && memberId == providerId;
     }
 
     function _requireVerified(IVerifier v, IVerifier.Attestation calldata att, Policy memory p) private view {

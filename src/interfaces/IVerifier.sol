@@ -2,62 +2,42 @@
 pragma solidity >=0.8.4 <0.9.0;
 
 /// @title IVerifier
-/// @notice Interface for the Verifier
+/// @notice Verifies Molpha attestations, and shows the registry they are checked against.
+/// @dev How the registry changes is `IRegistryMirror`; a consumer does not need it.
 interface IVerifier {
-    error InvalidPoP();
-    error InvalidPublicKey();
+    /// @dev The registry version is not held by this verifier.
     error InvalidRegistryVersion();
-    error MaxNodesReached();
-    error NodeNotEligible();
-    error IndexWitnessMismatch();
-    error ZeroAddress();
-    error ZeroAdmin();
-    /// @dev Provider slot outside `1..191`; slot 0 is reserved for the Molpha signer.
-    error InvalidProviderSlot();
-    /// @dev The provider slot already holds a key.
-    error ProviderSlotTaken();
-    /// @dev The provider slot holds no key.
-    error ProviderNotFound();
-    /// @dev The key is, or ever was, a node or a provider.
-    error ProviderNotEligible();
-    /// @dev The provider id was used before. Ids are never reused.
-    error ProviderIdTaken();
+    /// @dev No provider key has this id.
+    error UnknownProviderKey();
 
-    /// @notice Generic Schnorr proof data used for PoP and aggregate verification inputs.
+    /// @notice The aggregate Schnorr signature of a round, and who made it.
+    /// @dev The aggregate key is the sum of every signer's key. A set bit on an empty slot is refused
+    ///      (`R_BAD_QUORUM`), and so is a provider key that is unknown or was not valid at the round's
+    ///      time.
     /// @param signature Schnorr scalar `s`
-    /// @param commitment Ethereum address of commitment point `R`
-    struct SchnorrProof {
-        bytes32 signature;
-        address commitment;
-    }
-
-    /// @notice Schnorr signature data struct containing aggregated signature information
-    /// @dev `signersBitmap` uses 0-based bit positions: bit i set iff the key in slot i signed.
-    ///      Bits 0..63 are the node slots and bits 64..255 the provider slots (provider slot p is
-    ///      bit 64 + p). A removed key leaves a hole, and every other key keeps its slot; a set bit
-    ///      on a hole or past the last slot is rejected (`R_BAD_QUORUM`), and so is more than one
-    ///      set provider bit. A provider bit counts toward `signaturesRequired` like a node bit and
-    ///      adds its key to the aggregate.
-    /// @param signature The aggregated Schnorr signature
-    /// @param commitment The commitment point used in the signature
-    /// @param signersBitmap Bitmap of participating signer slots (bit i ↔ 0-based key slot i)
+    /// @param commitment Ethereum address of the commitment point `R`
+    /// @param nodeBitmap Bit `i` is set iff the node in slot `i` of `registryVersion` signed
+    /// @param providerKeyId The provider key that signed, or 0 for none. It counts toward
+    ///        `signaturesRequired` like one node.
     struct SchnorrSignature {
         bytes32 signature;
         address commitment;
-        uint256 signersBitmap;
+        uint64 nodeBitmap;
+        uint32 providerKeyId;
     }
 
     /// @notice The signed half of an attestation: everything covered by the aggregate signature.
     /// @dev Field order is load-bearing. It defines the signed preimage built by
     ///      `VerifierLib.constructMessage` and mirrored by the Cairo, Rust, and node signers.
+    ///      The signature's `nodeBitmap` and `providerKeyId` close that preimage.
     ///      Never reorder, insert, or widen a field without a coordinated cross-VM release.
     /// @param value Opaque 32-byte result. Either one ABI-encoded word (kind A) or
     ///        `keccak256(abi.encode(fields...))` (kind B). The verifier never learns which.
     /// @param sourceId Canonical data source identifier
     /// @param registryVersion The registry version
-    /// @param signaturesRequired The number of signatures required
+    /// @param signaturesRequired The number of signers required, a provider counting as one
     /// @param timestamp Gateway-assigned round time in unix MILLISECONDS. `maxAge` and registry
-    ///        activation are in seconds, so compare against `block.timestamp` using
+    ///        times are in seconds, so compare against `block.timestamp` using
     ///        `timestamp / 1000`.
     struct AttestationPayload {
         bytes32 value;
@@ -78,77 +58,12 @@ interface IVerifier {
         SchnorrSignature signature;
     }
 
-    /// @notice Emitted when a new node is added to the set
-    /// @param node The address of the new node
-    /// @param index The 0-based key slot assigned to the new node: the lowest hole, else the next slot
-    /// @param rawKeysPointer The storage pointer to the updated raw keys array
-    event LogNodeAdded(address indexed node, uint256 index, address rawKeysPointer);
-
-    /// @notice Emitted when a node is removed from the set
-    /// @param node The address of the removed node
-    /// @param oldIndex The key slot of the removed node, now a hole (or trimmed if it was last)
-    /// @param rawKeysPointer The storage pointer to the updated raw keys array
-    event LogNodeRemoved(address indexed node, uint256 oldIndex, address rawKeysPointer);
-
-    /// @notice Emitted when a provider signer is added
-    /// @param key The Ethereum address of the provider key
-    /// @param id The stable provider id
-    /// @param slot The provider slot; the key signs at bit `64 + slot`
-    /// @param keyPointer The SSTORE2 pointer to the provider's key (`x ‖ y`, 64 bytes)
-    event LogProviderAdded(address indexed key, uint32 indexed id, uint256 slot, address keyPointer);
-
-    /// @notice Emitted when a provider signer is removed
-    /// @param key The Ethereum address of the removed provider key
-    /// @param id The provider id the key held
-    /// @param slot The provider slot, now empty from the new version on
-    /// @param keyPointer The SSTORE2 pointer to the removed key, which older versions still read
-    event LogProviderRemoved(address indexed key, uint32 indexed id, uint256 slot, address keyPointer);
-
-    /// @notice Emitted after every registry mutation from the common transition tail
-    /// @dev `op`: 1 node added, 2 node removed, 3 provider added, 4 provider removed.
-    event RegistryAdvanced(uint256 indexed newVersion, bytes32 newRoot, uint8 op);
-
-    /// @notice Add a new node to the verifier
-    /// @dev Nodes take the lowest hole in slots 0..63, else the slot after the last node. When all
-    ///      64 node slots are live this reverts `MaxNodesReached`. Provider keys live apart, so they
-    ///      neither block a node slot nor add to the blob a node change rewrites.
-    /// @param compressedPubKey Compressed public key of the node
-    /// @param pop Schnorr proof-of-possession by the same key over the registration domain message
-    function addNode(bytes memory compressedPubKey, SchnorrProof calldata pop) external;
-
-    /// @notice Add a provider signer at bit `64 + slot`
-    /// @dev Owner only. Publishes a new registry version that keeps the node blob; the key signs
-    ///      for that version and every later one until it is removed. The slot must be empty. The
-    ///      key may not be, or ever have been, a node or a provider, and `id` may not have been used
-    ///      before. The proof of possession is
-    ///      the node construction over the provider domain:
-    ///      `keccak256(keccak256("MOLPHA_PROVIDER_POP_V1") ‖ address(this) ‖ compressedPubKey)`.
-    /// @param slot Provider slot `1..191`; slot 0 is reserved for the Molpha signer
-    /// @param compressedPubKey Compressed public key of the provider
-    /// @param pop Schnorr proof-of-possession by the same key over the provider domain message
-    /// @param id Stable provider id, never reused. It is the id the Solana registry assigned, so a
-    ///        consumer names the same provider on every chain.
-    function addProvider(uint256 slot, bytes memory compressedPubKey, SchnorrProof calldata pop, uint32 id) external;
-
-    /// @notice Remove the provider signer in `slot`
-    /// @dev Owner only. Publishes a new registry version that keeps the node blob; from it on the
-    ///      slot is empty and may take a new key and id. Older versions still resolve the slot to
-    ///      the removed key, and `providerIdOfKey` still answers for it.
-    /// @param slot Provider slot `1..191`
-    function removeProvider(uint256 slot) external;
-
-    /// @notice Remove a node from the verifier
-    /// @dev The node's slot becomes a hole; no other node moves. Trailing holes are trimmed.
-    /// @param node The address of the node to remove
-    /// @param index 0-based key slot of the node to remove
-    function removeNode(address node, uint256 index) external;
-
     /// @notice Verify an attestation's aggregate Schnorr signature
     /// @dev Total function: never reverts on the verification path. Every rejection is
     ///      `(false, code)`. Consumers that want reverting semantics should use `MolphaLib`.
-    ///      Any `signaturesRequired` live signers may sign, a provider counting as one and at most
-    ///      one provider per attestation: the verifier does not check which nodes the round was
-    ///      assigned to, nor which provider a source names (use `MolphaLib.verifyProvenance`).
+    ///      Any `signaturesRequired` live signers may sign. The verifier does not check which nodes
+    ///      the round was assigned to, nor which provider a source names (use
+    ///      `MolphaLib.verifyProvenance`).
     /// @param attestation The signed payload and its aggregate signature
     /// @param maxAge Maximum age in seconds for `attestation.payload.timestamp / 1000` relative
     ///        to `block.timestamp` (freshness is second-resolution; the timestamp itself is unix
@@ -157,71 +72,65 @@ interface IVerifier {
     /// @return code Result code; see `VerifyCodes`
     function verify(Attestation calldata attestation, uint64 maxAge) external view returns (bool success, uint8 code);
 
-    /// @notice Get the current registry version
-    /// @return registryVersion The current registry version
+    // ---- Nodes ----
+
+    /// @notice The newest registry version this verifier holds
+    /// @dev Solana may be ahead. A round stamped with a version this verifier does not have yet is
+    ///      `R_BAD_REGISTRY_VERSION` until someone syncs it.
     function getRegistryVersion() external view returns (uint256 registryVersion);
 
-    /// @notice Get the current registry pointer
-    /// @return registryPointer The current registry pointer
-    function getRegistryPointer() external view returns (address registryPointer);
-
-    /// @notice Get the registry pointer for a specific registry version
-    /// @param registryVersion The registry version
-    /// @return registryPointer The registry pointer for the specific registry version
-    function getRegistryPointer(uint256 registryVersion) external view returns (address registryPointer);
-
-    /// @notice Get the number of node key slots in the current registry version
-    /// @dev Holes count, so this can exceed the number of live nodes. Provider slots are not part of
-    ///      the node table and never count.
-    /// @return totalNodes The slot count
+    /// @notice Node slots of the newest version up to the last live one, holes included
     function getTotalNodes() external view returns (uint256 totalNodes);
 
-    /// @notice Membership status of `node`: `0` never, `1` active, `2` retired
-    function nodeStatus(address node) external view returns (uint8);
-
-    /// @notice Whether `node` is currently registered in the live registry version
-    function isNode(address node) external view returns (bool);
-
-    /// @notice Membership status of the provider key `key`: `0` never, `1` active, `2` retired
-    function providerStatus(address key) external view returns (uint8);
-
-    /// @notice The provider id a key was registered under, kept after removal
-    /// @dev Keys are unique across nodes and providers, so a key names at most one id. Old
-    ///      registry versions keep the key in their table, hence the mapping outlives the provider.
-    /// @param key The Ethereum address of a provider key
-    /// @return known False when `key` was never registered as a provider
-    /// @return id The provider id; meaningful only when `known`
-    function providerIdOfKey(address key) external view returns (bool known, uint32 id);
-
-    /// @notice The provider id of the key that held provider slot `slot` in `registryVersion`
-    /// @dev Reads the slot's record for that version, so a reused slot names the holder of that version.
-    ///      Reverts `InvalidRegistryVersion` for an unknown version and `InvalidProviderSlot` for a
-    ///      slot past 191. An empty slot (slot 0 included while it is unassigned) is `known == false`.
-    /// @return known False when the slot held no key in that version
-    /// @return id The provider id; meaningful only when `known`
-    function providerIdAt(uint256 registryVersion, uint256 slot) external view returns (bool known, uint32 id);
-
-    /// @notice Get the chained registry root for the current version
-    /// @return root The registry root
+    /// @notice The registry root of the newest version, equal to Solana's for that version
     function getRegistryRoot() external view returns (bytes32 root);
 
-    /// @notice Get the chained registry root for a specific registry version
-    /// @param registryVersion The registry version
-    /// @return root The registry root
+    /// @notice The registry root of `registryVersion`
     function getRegistryRoot(uint256 registryVersion) external view returns (bytes32 root);
 
-    /// @notice Activation timestamp for a registry version (`block.timestamp` at publish)
-    /// @param registryVersion The registry version
-    /// @return ts Unix seconds when the version became live
+    /// @notice Where the newest version's node keys are stored
+    /// @dev The code at the pointer is one zero byte, then 64 bytes `x || y` per slot of
+    ///      `getTotalNodes()`, zeros for a hole.
+    function getRegistryPointer() external view returns (address registryPointer);
+
+    /// @notice Where the node keys of `registryVersion` are stored
+    function getRegistryPointer(uint256 registryVersion) external view returns (address registryPointer);
+
+    /// @notice When Solana published `registryVersion`, unix seconds: the first second it is valid in
     function activatesAt(uint256 registryVersion) external view returns (uint256 ts);
 
-    /// @notice Retirement timestamp for a registry version (`activatesAt` of the successor)
-    /// @param registryVersion The registry version
-    /// @return ts Unix seconds when the version was superseded
+    /// @notice When Solana published the version after `registryVersion`, unix seconds
+    /// @dev The version still accepts rounds dated up to 600 seconds later. Reverts
+    ///      `InvalidRegistryVersion` while no successor is known here.
     function retiredAt(uint256 registryVersion) external view returns (uint256 ts);
 
-    /// @notice Whether `registryVersion` is the current head of the version chain
-    /// @param registryVersion The registry version
-    /// @return latest True when this version is the live registry head
+    /// @notice The lowest `signaturesRequired` a round over `registryVersion` may have
+    function minSignatures(uint256 registryVersion) external view returns (uint256 signatures);
+
+    /// @notice Whether `registryVersion` is the newest version this verifier holds
     function isLatestVersion(uint256 registryVersion) external view returns (bool latest);
+
+    /// @notice Whether the key with the Ethereum address `node` is live in the newest version
+    /// @dev Reads the whole node table: meant for calls from outside the chain.
+    function isNode(address node) external view returns (bool);
+
+    // ---- Provider keys ----
+
+    /// @notice Who a provider key belongs to
+    /// @param keyId The attestation's `providerKeyId`
+    /// @return known False when no key has this id
+    /// @return memberId The provider's stable id, the one its Solana registration gave it. Member 0 is
+    ///         the Molpha signer. An id never changes its key or its member.
+    function providerOf(uint32 keyId) external view returns (bool known, uint32 memberId);
+
+    /// @notice A provider key's whole record; reverts `UnknownProviderKey` when there is none
+    /// @return memberId The provider's stable id
+    /// @return activeFrom First second it may sign for, unix seconds
+    /// @return revokedAt First second it may no longer sign for, 0 while it is not revoked
+    /// @return x The key's x coordinate
+    /// @return y The key's y coordinate
+    function getProviderKey(uint32 keyId)
+        external
+        view
+        returns (uint32 memberId, uint64 activeFrom, uint64 revokedAt, bytes32 x, bytes32 y);
 }

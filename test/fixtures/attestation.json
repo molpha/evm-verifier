@@ -1,11 +1,18 @@
 {
   "producer": "molpha-evm-verifier",
   "payloadKind": "consumer-sdk-attestation-vector",
-  "version": 1,
-  "note": "Shares the 12 keys of fixture.json. messageHash and replayKey are the cross-VM parity anchors.",
-  "registeredNodeCount": 12,
-  "registryVersion": 12,
-  "keysFrom": "test/fixtures/fixture.json",
+  "version": 2,
+  "note": "messageHash and replayKey are the cross-VM parity anchors.",
+  "registry": {
+    "version": 12,
+    "publishedAt": 1700000000,
+    "minSignatures": 3,
+    "nodeKeys": "0x4ca83edc3f836bff53708442f2a8995b1136a9534c941449e7741672845ac85551a059db7916a7019d6c3917f806deb78f603d5df588a85229db14d4f5b3a9782d576d721d67683eb2edaaf84229a2afb908fdf3520b7c0f108598a73e900d34a3f70268cba1314524dab13101ca34b6400c464460fc0cf3bce2c7497b66836586bb26b6c59b6c32e24f596c1b7ec725ca061e6651810070aeab4e38d34cd601f9f2c63aff389f2899a00b9072b5314e397f05f9267ec091eee644d6c110e20c0261ac530c4ef7e814819dbaa010e3070a0254038e67438d5b2b44635b64520d3a12b19bb71f41ab20a03c0c711d98a7191b0a00a4f2387c47c802e44b5ed3c31c60610717203e01e42ca1e7430b6e0965f0eb10de743c7ff23c6797132fddcbbd2f0691ff4d6830fbb14c61f17e39004058cf317eb9611a7b0e121a9a0c8b3c2896c5df7ac1a759eb40e462583315e0f7e35f650c4f034f6a189bc498635b9aff3578779cfc4e488eca826b0fcbb43b9d1d0c5dee8e3ab200fd5c4b1d3af457e05db42c1f392f539cd32c51a612391e9b71f28c5ab54fedda18804f66677725cc964346167e5f66b54967669cede3b6ecb60aec79ef42f6303884ab612eb2d3cea1739d9d7ff947eea100fb253ac98a1e1406567d2a7f4bcc3bf5d925a31a808d3a25fae5b4ab13301d7e70b867d80aade56fe205bf25cd01f321759bb5fcff91dfc15131a724ac3c396b4bb25a3e2477da49d0ac583244256c37f8827a7aaf9232189f13f468926ae527cc8c923e761c34f629a2dc09f99aa58a7f0ded07db2a8da30dce85ffb2aad6f45cebf2f618106a7d00a4cc5bfc60a98ce2e974b5bbfb2282779a1e6316846a9879b9694fdca6c6de6cccd2936eb5cf551816b70e109693662a6d772598a28e4112a83718647d0d589771ba1de63a67cd0290c764a86814890a87369f4dfcc0278b4d7eb04f9f1c9aeb1ae3b8bfab612969158e584b5d9d25f73c7f2cbfd11814a76b9b8616e854d6a826b993bfb949221ccecb6e167562627447fb04ca99bc1a34e3bb33f9819c89cd00789e350f8a9dc3cd048394",
+    "providerLog": [
+      "0x0100000001000000006553f100000000002636aad095242627061ce0229981f81a8e80148e488cfb3c248e4b2523c2c2633cede61a8ec7ed6634aedb53d1555538e2f22010216e4204500ee17597f970ab",
+      "0x0100000002000000006553f100000000073fa2768fe808cdc96c7e5d1fea0a92238838bc083bf2055abf5002a6793095bb102c722a443c3abe92dc98584f5f330f823856c9b5907a6ad8b3d27dfeea04ef"
+    ]
+  },
   "cases": [
     {
       "name": "kindA-int256",
@@ -19,9 +26,10 @@
           "timestamp": 1700000000000
         },
         "signature": {
-          "signature": "0x8d0597c6d418a8c6397ad832cda1ed2d1d55e2777943bb5ca83160ba9118a4fd",
-          "commitment": "0x2D91b53b7DAE92B3731d690efc315f2695Bb0975",
-          "signersBitmap": 339
+          "signature": "0xe7a792d68379a13b54865ab86c592a19179f99ee75e6e8f80a2ae71fd46dd3de",
+          "commitment": "0xf24Faab9fB4B5DFd524E43674ba2F2536b2db460",
+          "nodeBitmap": 83,
+          "providerKeyId": 2
         }
       },
       "policy": { "sourceId": "0xa6729f7c91f13795a38aa67f4bc816fae5bef9ffbeb4319c69a9242f2e68cdbc", "minSignatures": 5, "maxAge": 0 },
@@ -30,7 +38,7 @@
         "verifyCode": 0,
         "libOk": true,
         "libCode": 0,
-        "messageHash": "0x1f081c05ef4dfa658a55dd6e80cd70c34710fce23b771a3422ac079aa09c8da8",
+        "messageHash": "0xb5a77f54906e3fb702cdd08a61b4aa5ba654b18080e89d70d6c51b7bd520533a",
         "replayKey": "0xfba843a175567351eede3c9f4a52d67ba3edc58dce25d4a61fdad8c80284751a",
         "asInt256": "-1234"
       }
@@ -48,9 +56,10 @@
           "timestamp": 1700000000000
         },
         "signature": {
-          "signature": "0xaa61b446b25fbd7a0c35f58394df91c9709ff7065612986602b895dc929d267c",
-          "commitment": "0x3b7D9F9859A5AAac41557A21C2B610DbF785207f",
-          "signersBitmap": 339
+          "signature": "0xc7f62b65a7acf238401a8cc1f32163bd6ab3874d2edecc0d2aa07e8d5130b06a",
+          "commitment": "0xc5E22F420C45C6db8e739a02E731CBB005932f10",
+          "nodeBitmap": 339,
+          "providerKeyId": 0
         }
       },
       "policy": { "sourceId": "0xa6729f7c91f13795a38aa67f4bc816fae5bef9ffbeb4319c69a9242f2e68cdbc", "minSignatures": 5, "maxAge": 0 },
@@ -59,7 +68,7 @@
         "verifyCode": 0,
         "libOk": true,
         "libCode": 0,
-        "messageHash": "0x73e42f102997909d3a191cfbf210efba1564f263847b527fe8472784ff070965",
+        "messageHash": "0xe3df4c770d6a39fa86f13d5d550461390f598e92002c5bb4e341097805f22776",
         "replayKey": "0xfba843a175567351eede3c9f4a52d67ba3edc58dce25d4a61fdad8c80284751a",
         "tuple": [42, "molpha", "cross-vm"]
       }

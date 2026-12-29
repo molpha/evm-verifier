@@ -5,22 +5,8 @@ import {Test} from "forge-std/Test.sol";
 
 import {LibSecp256k1} from "../../src/libs/LibSecp256k1.sol";
 
-/// @dev External wrapper for the reverting entry points, so `vm.expectRevert` arms against a real
-///      call frame rather than the inlined test body.
-contract Secp256k1Harness {
-    function compress(LibSecp256k1.Point calldata p) external pure returns (bytes memory) {
-        return LibSecp256k1.compress(p);
-    }
-
-    function decompress(bytes calldata comp) external view returns (LibSecp256k1.Point memory) {
-        return LibSecp256k1.decompress(comp);
-    }
-}
-
 contract LibSecp256k1Test is Test {
     using LibSecp256k1 for LibSecp256k1.Point;
-
-    Secp256k1Harness internal harness = new Secp256k1Harness();
 
     function _secret(uint256 slot) internal pure returns (uint256) {
         return (uint256(keccak256(abi.encodePacked("MOLPHA_SECP_TEST_KEY", slot))) % (LibSecp256k1.Q() - 1)) + 1;
@@ -61,125 +47,9 @@ contract LibSecp256k1Test is Test {
         assertFalse(LibSecp256k1.Point({x: 1, y: 1}).isOnCurve());
     }
 
-    function test_fieldP_matchesTheSecp256k1Prime() public pure {
-        assertEq(LibSecp256k1.fieldP(), 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F);
-    }
-
     function testFuzz_yParity_matchesLowBit(uint128 slotSeed) public view {
         LibSecp256k1.Point memory p = LibSecp256k1.mulAffine(LibSecp256k1.G(), _secret(slotSeed));
         assertEq(p.yParity(), p.y & 1);
-    }
-
-    // ---------------------------------------------------------------------
-    // pubkeyAddressFromScalar
-    // ---------------------------------------------------------------------
-
-    /// @dev The `ecrecover` shortcut is the only reason witness checks are O(1); it has to agree
-    ///      with the scalar multiplication it replaces on every input.
-    function testFuzz_pubkeyAddressFromScalar_matchesScalarMultiplication(uint128 slotSeed) public view {
-        uint256 sk = _secret(slotSeed);
-        assertEq(LibSecp256k1.pubkeyAddressFromScalar(sk), LibSecp256k1.mulAffine(LibSecp256k1.G(), sk).toAddress());
-    }
-
-    /// @dev Out-of-domain scalars return the zero address rather than reverting, so callers can
-    ///      treat it as "not a key".
-    function test_pubkeyAddressFromScalar_returnsZeroOutsideTheScalarField() public pure {
-        assertEq(LibSecp256k1.pubkeyAddressFromScalar(0), address(0), "zero scalar");
-        assertEq(LibSecp256k1.pubkeyAddressFromScalar(LibSecp256k1.Q()), address(0), "scalar == Q");
-        assertEq(LibSecp256k1.pubkeyAddressFromScalar(type(uint256).max), address(0), "scalar above Q");
-    }
-
-    function test_pubkeyAddressFromScalar_acceptsTheLargestValidScalar() public view {
-        uint256 sk = LibSecp256k1.Q() - 1;
-        assertEq(LibSecp256k1.pubkeyAddressFromScalar(sk), LibSecp256k1.mulAffine(LibSecp256k1.G(), sk).toAddress());
-    }
-
-    // ---------------------------------------------------------------------
-    // compress / decompress
-    // ---------------------------------------------------------------------
-
-    function test_compress_encodesParityInThePrefix() public view {
-        // Walk slots until both parities are observed, so neither prefix branch is assumed.
-        bool sawEven;
-        bool sawOdd;
-        for (uint256 slot = 1; slot <= 8 && !(sawEven && sawOdd); ++slot) {
-            LibSecp256k1.Point memory p = LibSecp256k1.mulAffine(LibSecp256k1.G(), _secret(slot));
-            bytes memory comp = LibSecp256k1.compress(p);
-
-            assertEq(comp.length, 33, "compressed keys are 33 bytes");
-            assertEq(uint8(comp[0]), p.y & 1 == 0 ? 0x02 : 0x03, "prefix encodes y parity");
-            _assertPointEq(LibSecp256k1.decompress(comp), p, "round trip");
-
-            if (p.y & 1 == 0) sawEven = true;
-            else sawOdd = true;
-        }
-        assertTrue(sawEven, "expected an even-y sample");
-        assertTrue(sawOdd, "expected an odd-y sample");
-    }
-
-    function testFuzz_compressDecompress_roundTrips(uint128 slotSeed) public view {
-        LibSecp256k1.Point memory p = LibSecp256k1.mulAffine(LibSecp256k1.G(), _secret(slotSeed));
-        _assertPointEq(LibSecp256k1.decompress(LibSecp256k1.compress(p)), p, "round trip");
-    }
-
-    function test_compress_revertsForCoordinatesOutsideTheField() public {
-        uint256 p = LibSecp256k1.fieldP();
-
-        vm.expectRevert(LibSecp256k1.CoordinatesOutOfRange.selector);
-        harness.compress(LibSecp256k1.Point({x: p, y: 1}));
-
-        vm.expectRevert(LibSecp256k1.CoordinatesOutOfRange.selector);
-        harness.compress(LibSecp256k1.Point({x: 1, y: p}));
-    }
-
-    /// @dev Compression must not launder an off-curve point into a well-formed 33-byte key that
-    ///      `decompress` would later resolve to a different point.
-    function test_compress_revertsForAnOffCurvePoint() public {
-        vm.expectRevert(LibSecp256k1.PointNotOnCurve.selector);
-        harness.compress(LibSecp256k1.Point({x: 1, y: 1}));
-
-        LibSecp256k1.Point memory g = LibSecp256k1.G();
-        vm.expectRevert(LibSecp256k1.PointNotOnCurve.selector);
-        harness.compress(LibSecp256k1.Point({x: g.x, y: g.y ^ 1}));
-    }
-
-    function test_decompress_revertsForMalformedInput() public {
-        vm.expectRevert(LibSecp256k1.InvalidCompressedPubkeyLength.selector);
-        harness.decompress(hex"02");
-
-        vm.expectRevert(LibSecp256k1.InvalidCompressedPubkeyLength.selector);
-        harness.decompress(abi.encodePacked(bytes1(0x02), bytes32(uint256(1)), bytes1(0x00)));
-
-        vm.expectRevert(LibSecp256k1.InvalidCompressedPubkeyPrefix.selector);
-        harness.decompress(abi.encodePacked(bytes1(0x04), bytes32(uint256(1))));
-
-        vm.expectRevert(LibSecp256k1.CompressedPubkeyXOutOfRange.selector);
-        harness.decompress(abi.encodePacked(bytes1(0x02), bytes32(LibSecp256k1.fieldP())));
-    }
-
-    /// @dev `_modExp` returns a square root only for quadratic residues; for everything else the
-    ///      candidate squares to `-rhs`, and the check must catch it instead of returning a point
-    ///      that is not on the curve. x = 5 is such a non-residue.
-    function test_decompress_revertsWhenXHasNoCurvePoint() public {
-        vm.expectRevert(LibSecp256k1.PointNotOnCurve.selector);
-        harness.decompress(abi.encodePacked(bytes1(0x02), bytes32(uint256(5))));
-
-        vm.expectRevert(LibSecp256k1.PointNotOnCurve.selector);
-        harness.decompress(abi.encodePacked(bytes1(0x03), bytes32(uint256(5))));
-    }
-
-    /// @dev Both parity encodings of the same x resolve to the two points of that x, and they are
-    ///      reflections across the x-axis.
-    function test_decompress_parityPrefixSelectsTheReflection() public view {
-        bytes32 x = bytes32(LibSecp256k1.G().x);
-        LibSecp256k1.Point memory even = LibSecp256k1.decompress(abi.encodePacked(bytes1(0x02), x));
-        LibSecp256k1.Point memory odd = LibSecp256k1.decompress(abi.encodePacked(bytes1(0x03), x));
-
-        assertEq(even.x, odd.x, "same x-coordinate");
-        assertEq(even.y & 1, 0, "0x02 selects even y");
-        assertEq(odd.y & 1, 1, "0x03 selects odd y");
-        assertEq(addmod(even.y, odd.y, LibSecp256k1.fieldP()), 0, "the two roots are negatives mod P");
-        assertTrue(even.isOnCurve() && odd.isOnCurve());
     }
 
     // ---------------------------------------------------------------------
